@@ -133,6 +133,20 @@ Discord 不支援 `/deeplook off` 這種 trailing text。`off` 是 `mode` 選項
 - 模型在必須回覆時仍沉默，插件送出 `？`。
 - 未開啟的頻道不會送到 DSH。
 
+### 自主節律（群事件）
+
+一般訊息不再即時送進模型。bridge 先累積事件，再依安靜窗喚醒模型：
+
+- 群組內所有 `/deeplook` 開啟的頻道共用同一個 DSH session（標題 `[GuildName]`）。
+- 事件以 Discord messageId 排序；重複或比水位舊的訊息直接丟棄。
+- 安靜窗（`Wake Quiet`，預設 15000 ms）內沒有新訊息才喚醒；最長等待 `Wake Max Delay`（預設 90000 ms）。
+- `@bot` 或回覆 bot 會立即喚醒，不受安靜窗限制。
+- 一次喚醒只輸出一段回覆，送到「需要回覆」的頻道；沒有需回覆時送最後一個非靜默頻道。
+- bot 重啟後會補抓離線期間的訊息（需要 Read Message History；`Backfill Limit` 每頻道預設 300 則、只補最近 7 天）。第一次啟用（沒有水位）不補歷史。
+- 水位代表「已交給模型」；崩潰在寫回前會重送該批（at-least-once，極少數情況會重複回覆一次）。
+- `/reset` 會丟掉待處理事件，但保留水位，不會重播。
+- session 與 container 改為每個群一個（`workspaces/<guildId>`、`dsh-discord-<guildId>`）；舊的 per-channel 容器與 workspace 不會自動合併或刪除。
+
 ### 發言冷卻
 
 `Speech Cooldown (ms)` 控制可選回覆的最短間隔。預設是 `30000`。

@@ -144,13 +144,13 @@ function makeBackend(
   bus: EventBus,
   replyTimeoutMs = 5_000,
   modelSelection?: ModelSelection,
-  onSessionBound?: (sessionId: string, channelId: string, workspace: string) => void
+  onSessionBound?: (sessionId: string, guildId: string, workspace: string) => void
 ): LocalSessionBackend {
   return new LocalSessionBackend({
     controller,
     subscribeSessionEvents: bus.subscribe,
     logger,
-    statePath: join(directory, 'sessions.json'),
+    statePath: join(directory, 'sessions-v2.json'),
     agentsDir: join(directory, 'agents'),
     workspacesDir: join(directory, 'workspaces'),
     onSessionBound,
@@ -175,10 +175,10 @@ describe('LocalSessionBackend', () => {
       expect(controller.creates).toBe(1);
       expect(controller.prompts).toHaveLength(2);
       expect(controller.prompts[0]).toContain('[需回覆]');
-      expect(existsSync(join(directory, 'sessions.json'))).toBe(true);
-      expect(JSON.parse(readFileSync(join(directory, 'sessions.json'), 'utf8'))).toMatchObject({
+      expect(existsSync(join(directory, 'sessions-v2.json'))).toBe(true);
+      expect(JSON.parse(readFileSync(join(directory, 'sessions-v2.json'), 'utf8'))).toMatchObject({
         sessions: {
-          [CHANNEL]: {
+          [MESSAGE.guildId]: {
             sessionId: 'session-1',
             preset: 'discord-whale'
           }
@@ -270,7 +270,7 @@ describe('LocalSessionBackend', () => {
       await backend.onMessage(MESSAGE);
 
       expect(controller.renames).toEqual([
-        { sessionId: 'session-1', title: '[Test Guild]general' }
+        { sessionId: 'session-1', title: '[Test Guild]' }
       ]);
       await backend.stop();
     });
@@ -281,11 +281,11 @@ describe('LocalSessionBackend', () => {
       const bus = new EventBus();
       const controller = new FakeController(bus);
       writeFileSync(
-        join(directory, 'sessions.json'),
+        join(directory, 'sessions-v2.json'),
         JSON.stringify({
           version: 1,
           sessions: {
-            [CHANNEL]: {
+            [MESSAGE.guildId]: {
               sessionId: 'session-old',
               preset: 'discord-whale',
               cwd: join(directory, 'agents'),
@@ -304,7 +304,7 @@ describe('LocalSessionBackend', () => {
       expect(controller.prompts[0]).toContain('[需回覆]');
       expect(controller.creates).toBe(0);
       expect(controller.renames).toEqual([
-        { sessionId: 'session-old', title: '[Test Guild]general' }
+        { sessionId: 'session-old', title: '[Test Guild]' }
       ]);
       await backend.stop();
     });
@@ -335,20 +335,20 @@ describe('LocalSessionBackend', () => {
     await withTempDir(async (directory) => {
       const bus = new EventBus();
       const controller = new FakeController(bus);
-      const bindings: Array<{ sessionId: string; channelId: string; workspace: string }> = [];
+      const bindings: Array<{ sessionId: string; guildId: string; workspace: string }> = [];
       const backend = makeBackend(directory, controller, bus, 5_000, undefined, (...args) => {
-        bindings.push({ sessionId: args[0], channelId: args[1], workspace: args[2] });
+        bindings.push({ sessionId: args[0], guildId: args[1], workspace: args[2] });
       });
       await backend.start();
 
       await backend.onMessage(MESSAGE);
 
-      expect(controller.cwds).toEqual([join(directory, 'workspaces', CHANNEL)]);
+      expect(controller.cwds).toEqual([join(directory, 'workspaces', MESSAGE.guildId)]);
       expect(bindings).toEqual([
         {
           sessionId: 'session-1',
-          channelId: CHANNEL,
-          workspace: join(directory, 'workspaces', CHANNEL)
+          guildId: MESSAGE.guildId,
+          workspace: join(directory, 'workspaces', MESSAGE.guildId)
         }
       ]);
       await backend.stop();
@@ -394,7 +394,7 @@ describe('LocalSessionBackend administrator controls', () => {
       controller,
       subscribeSessionEvents: bus.subscribe,
       logger,
-      statePath: join(directory, 'sessions.json'),
+      statePath: join(directory, 'sessions-v2.json'),
       agentsDir: join(directory, 'agents'),
       workspacesDir: join(directory, 'workspaces'),
       onSessionRetired,
@@ -413,7 +413,7 @@ describe('LocalSessionBackend administrator controls', () => {
       await backend.start();
 
       await backend.onMessage(MESSAGE);
-      expect(backend.channelSnapshot(CHANNEL)).toMatchObject({
+      expect(backend.guildSnapshot(MESSAGE.guildId)).toMatchObject({
         pending: false,
         session: {
           sessionId: 'session-1',
@@ -422,19 +422,19 @@ describe('LocalSessionBackend administrator controls', () => {
         }
       });
 
-      expect(backend.resetChannel(CHANNEL)).toBe(true);
+      expect(backend.resetGuild(MESSAGE.guildId)).toBe(true);
       expect(retired).toEqual(['session-1']);
-      expect(backend.channelSnapshot(CHANNEL).session).toBeUndefined();
+      expect(backend.guildSnapshot(MESSAGE.guildId).session).toBeUndefined();
       expect(
-        JSON.parse(readFileSync(join(directory, 'sessions.json'), 'utf8'))
+        JSON.parse(readFileSync(join(directory, 'sessions-v2.json'), 'utf8'))
       ).toMatchObject({ sessions: {} });
 
       // Nothing is bound any more, so a second reset is a no-op.
-      expect(backend.resetChannel(CHANNEL)).toBe(false);
+      expect(backend.resetGuild(MESSAGE.guildId)).toBe(false);
 
       await backend.onMessage({ ...MESSAGE, messageId: '777777777777777777' });
       expect(controller.creates).toBe(2);
-      expect(backend.channelSnapshot(CHANNEL).session?.sessionId).toBe('session-2');
+      expect(backend.guildSnapshot(MESSAGE.guildId).session?.sessionId).toBe('session-2');
       // The old session was retired exactly once.
       expect(retired).toEqual(['session-1']);
       await backend.stop();
@@ -448,8 +448,8 @@ describe('LocalSessionBackend administrator controls', () => {
       const backend = makeAdminBackend(directory, controller, bus, () => undefined);
       await backend.start();
 
-      expect(backend.channelSnapshot('333333333333333333')).toEqual({ pending: false });
-      expect(backend.resetChannel('333333333333333333')).toBe(false);
+      expect(backend.guildSnapshot('333333333333333333')).toEqual({ pending: false });
+      expect(backend.resetGuild('333333333333333333')).toBe(false);
       await backend.stop();
     });
   });
@@ -465,7 +465,7 @@ describe('LocalSessionBackend administrator controls', () => {
       const reply = await backend.onMessage(MESSAGE);
 
       expect(reply).toBeNull();
-      const snapshot = backend.channelSnapshot(CHANNEL);
+      const snapshot = backend.guildSnapshot(MESSAGE.guildId);
       expect(snapshot.lastError?.message).toContain('timed out');
       expect(typeof snapshot.lastError?.at).toBe('string');
       expect(snapshot.pending).toBe(false);

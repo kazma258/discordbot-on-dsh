@@ -80,7 +80,7 @@ describe('ContainerManager', () => {
       const engine = (manager as unknown as { engine: FakeEngine }).engine;
       engine.delayMs = 10;
       manager.bindSession('session-1', {
-        channelId: '123456789',
+        scopeId: '123456789',
         workspace: join(tmpdir(), 'unused-workspace')
       });
       const results = await Promise.all([
@@ -98,7 +98,7 @@ describe('ContainerManager', () => {
       const engine = (manager as unknown as { engine: FakeEngine }).engine;
       engine.timedOut = true;
       manager.bindSession('session-1', {
-        channelId: '123456789',
+        scopeId: '123456789',
         workspace: join(tmpdir(), 'unused-workspace')
       });
       await expect(manager.exec('session-1', ['slow'])).rejects.toThrow(/timed out/);

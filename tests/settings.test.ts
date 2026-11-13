@@ -24,7 +24,10 @@ describe('normalizeSettings', () => {
       speechCooldownMs: 30_000,
       logLevel: 'debug',
       videoPackage: 'guimatheus92/mcp-video-analyzer',
-      ownerUserId: ''
+      ownerUserId: '',
+      wakeQuietMs: 15_000,
+      wakeMaxDelayMs: 90_000,
+      backfillLimit: 300
     });
   });
 

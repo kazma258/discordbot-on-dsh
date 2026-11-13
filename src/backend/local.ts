@@ -6,9 +6,9 @@ import type { Logger } from '../logger.js';
 import { cleanDshReply, formatDshPrompt } from '../prompt.js';
 import { KeyedQueue } from '../queue.js';
 import { loadSessionState, saveSessionState, type SessionRecord } from '../state.js';
-import { formatSessionTitle } from '../title.js';
+import { formatGuildSessionTitle } from '../title.js';
 import type {
-  ChannelAdminBackend,
+  GuildAdminBackend,
   ChannelErrorInfo,
   ChannelRuntimeSnapshot,
   IncomingDiscordMessage,
@@ -29,7 +29,7 @@ export interface LocalBackendOptions {
   readonly workspacesDir?: string;
   readonly onSessionBound?: (
     sessionId: string,
-    channelId: string,
+    guildId: string,
     workspace: string
   ) => void;
   readonly onSessionRetired?: (sessionId: string) => void;
@@ -82,7 +82,7 @@ function isSessionNotFound(error: unknown): boolean {
  * It creates one `discord-whale` session per channel and prompts it through
  * the host `sessionController`; no DSH cookie or Web API is involved.
  */
-export class LocalSessionBackend implements ChannelAdminBackend {
+export class LocalSessionBackend implements GuildAdminBackend {
   private readonly controller: SessionControllerLike;
   private readonly subscribeSessionEvents: SessionEventSubscriber;
   private readonly logger: Logger;
@@ -135,7 +135,7 @@ export class LocalSessionBackend implements ChannelAdminBackend {
       replyRequired: message.replyRequired,
       textChars: message.text.length
     });
-    return this.queue.enqueue(message.channelId, () => this.processMessage(message));
+    return this.queue.enqueue(message.guildId, () => this.processMessage(message));
   }
 
   private writeDiagnostic(phase: string, extra: Record<string, unknown> = {}): void {
@@ -153,8 +153,8 @@ export class LocalSessionBackend implements ChannelAdminBackend {
   }
 
   /** Remember the most recent failed turn for the `/status` command. */
-  private recordError(channelId: string, error: unknown): void {
-    this.lastErrors.set(channelId, {
+  private recordError(guildId: string, error: unknown): void {
+    this.lastErrors.set(guildId, {
       at: new Date().toISOString(),
       message: errorText(error)
     });
@@ -165,21 +165,21 @@ export class LocalSessionBackend implements ChannelAdminBackend {
    * connection (which also unbinds the container). DSH session data stays on
    * disk; the next message creates a fresh session in the same workspace.
    */
-  resetChannel(channelId: string): boolean {
+  resetGuild(guildId: string): boolean {
     const known =
-      this.connections.has(channelId) ||
-      this.records.has(channelId) ||
-      this.pending.has(channelId);
-    this.retire(channelId);
-    this.logger.info('channel session reset', { channelId, known });
+      this.connections.has(guildId) ||
+      this.records.has(guildId) ||
+      this.pending.has(guildId);
+    this.retire(guildId);
+    this.logger.info('channel session reset', { guildId, known });
     return known;
   }
 
   /** Read-only state for `/status`; never creates or touches a session. */
-  channelSnapshot(channelId: string): ChannelRuntimeSnapshot {
-    const record = this.records.get(channelId);
-    const connection = this.connections.get(channelId);
-    const lastError = this.lastErrors.get(channelId);
+  guildSnapshot(guildId: string): ChannelRuntimeSnapshot {
+    const record = this.records.get(guildId);
+    const connection = this.connections.get(guildId);
+    const lastError = this.lastErrors.get(guildId);
     return {
       ...(record === undefined
         ? {}
@@ -193,15 +193,15 @@ export class LocalSessionBackend implements ChannelAdminBackend {
             }
           }),
       ...(lastError === undefined ? {} : { lastError }),
-      pending: this.pending.has(channelId)
+      pending: this.pending.has(guildId)
     };
   }
 
   async stop(): Promise<void> {
-    for (const [channelId, pending] of this.pending) {
+    for (const [guildId, pending] of this.pending) {
       clearTimeout(pending.timer);
       pending.reject(new Error('Discord local backend stopped'));
-      this.pending.delete(channelId);
+      this.pending.delete(guildId);
     }
     for (const connection of this.connections.values()) {
       connection.unsubscribe();
@@ -242,7 +242,7 @@ export class LocalSessionBackend implements ChannelAdminBackend {
         this.logger.warn('DSH session no longer exists; recreating', {
           channelId: message.channelId
         });
-        this.retire(message.channelId);
+        this.retire(message.guildId);
         try {
           const replyText = await this.runPrompt(message);
           const reply = cleanDshReply(replyText);
@@ -268,7 +268,7 @@ export class LocalSessionBackend implements ChannelAdminBackend {
             error: errorText(retryError),
             stack: retryError instanceof Error ? retryError.stack : undefined
           });
-          this.recordError(message.channelId, retryError);
+          this.recordError(message.guildId, retryError);
           this.logger.error('DSH turn failed after session recreation', {
             channelId: message.channelId,
             messageId: message.messageId,
@@ -284,7 +284,7 @@ export class LocalSessionBackend implements ChannelAdminBackend {
         error: errorText(error),
         stack: error instanceof Error ? error.stack : undefined
       });
-      this.recordError(message.channelId, error);
+      this.recordError(message.guildId, error);
       this.logger.error('DSH turn failed', {
         channelId: message.channelId,
         messageId: message.messageId,
@@ -302,7 +302,7 @@ export class LocalSessionBackend implements ChannelAdminBackend {
       messageId: message.messageId,
       sessionId: connection.sessionId
     });
-    const reply = this.waitForTurn(message.channelId, connection.sessionId, this.replyTimeoutMs);
+    const reply = this.waitForTurn(message.guildId, connection.sessionId, this.replyTimeoutMs);
     const content: PromptContentPart[] = [
       { type: 'text', text: formatDshPrompt(
         message.text,
@@ -333,7 +333,7 @@ export class LocalSessionBackend implements ChannelAdminBackend {
         messageId: message.messageId,
         error: errorText(error)
       });
-      this.failPending(message.channelId, error);
+      this.failPending(message.guildId, error);
     }
     return reply;
   }
@@ -358,26 +358,26 @@ export class LocalSessionBackend implements ChannelAdminBackend {
     });
   }
 
-  private waitForTurn(channelId: string, sessionId: string, timeoutMs: number): Promise<string> {
-    if (this.pending.has(channelId)) {
+  private waitForTurn(guildId: string, sessionId: string, timeoutMs: number): Promise<string> {
+    if (this.pending.has(guildId)) {
       return Promise.reject(new Error('a DSH turn is already pending for this channel'));
     }
 
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(channelId);
+        this.pending.delete(guildId);
         reject(new Error(`DSH reply timed out after ${timeoutMs}ms`));
         void this.controller.cancel?.({ sessionId }).catch((error: unknown) => {
-          this.logger.warn('failed to cancel timed-out DSH turn', { channelId, sessionId, error });
+          this.logger.warn('failed to cancel timed-out DSH turn', { guildId, sessionId, error });
         });
       }, timeoutMs);
 
-      this.pending.set(channelId, { resolve, reject, timer, turn: null, text: '' });
+      this.pending.set(guildId, { resolve, reject, timer, turn: null, text: '' });
     });
   }
 
-  private handleEvent(channelId: string, event: SessionEventLike): void {
-    const pending = this.pending.get(channelId);
+  private handleEvent(guildId: string, event: SessionEventLike): void {
+    const pending = this.pending.get(guildId);
     if (!pending) return;
 
     if (event.type === 'turn/start') {
@@ -399,16 +399,16 @@ export class LocalSessionBackend implements ChannelAdminBackend {
       const turn = event.data?.turn;
       if (typeof turn !== 'number' || pending.turn !== turn) return;
 
-      this.pending.delete(channelId);
+      this.pending.delete(guildId);
       clearTimeout(pending.timer);
       this.writeDiagnostic('turn-end', {
-        channelId,
+        guildId,
         turn,
         replyChars: pending.text.length,
         reason: event.data?.reason
       });
       this.logger.debug('DSH turn ended', {
-        channelId,
+        guildId,
         turn,
         reason: event.data?.reason
       });
@@ -417,24 +417,19 @@ export class LocalSessionBackend implements ChannelAdminBackend {
   }
 
   private async ensureConnection(message: IncomingDiscordMessage): Promise<Connection> {
-    const channelId = message.channelId;
-    const existing = this.connections.get(channelId);
+    const guildId = message.guildId;
+    const existing = this.connections.get(guildId);
     if (existing) return existing;
 
-    const title = formatSessionTitle(
-      message.guildName,
-      message.channelName,
-      message.guildId,
-      channelId
-    );
-    let record = this.records.get(channelId);
+    const title = formatGuildSessionTitle(message.guildName, guildId);
+    let record = this.records.get(guildId);
     if (record && record.preset !== this.presetId) {
       this.logger.warn('session preset changed; recreating', {
-        channelId,
+        guildId,
         oldPreset: record.preset,
         newPreset: this.presetId
       });
-      this.retire(channelId);
+      this.retire(guildId);
       record = undefined;
     }
 
@@ -442,46 +437,46 @@ export class LocalSessionBackend implements ChannelAdminBackend {
     // which composes the recorded agent preset (including the persona). The
     // later prompt then reuses that live agent.
     if (record) {
-      await this.applyTitle(record.sessionId, title, channelId);
+      await this.applyTitle(record.sessionId, title, guildId);
     } else {
-      record = await this.createSession(channelId, title);
+      record = await this.createSession(guildId, title);
     }
 
     let workspace = record.cwd;
     if (record.cwd === this.agentsDir) {
-      workspace = this.workspaceFor(channelId);
+      workspace = this.workspaceFor(guildId);
       this.migrateLegacyWorkspace(record.cwd, workspace);
       this.logger.warn('session uses the legacy shared workspace; migrated tools to per-channel workspace', {
-        channelId,
+        guildId,
         sessionId: record.sessionId,
         from: record.cwd,
         to: workspace
       });
     }
-    this.onSessionBound?.(record.sessionId, channelId, workspace);
+    this.onSessionBound?.(record.sessionId, guildId, workspace);
 
     const connection: Connection = {
       sessionId: record.sessionId,
       unsubscribe: this.subscribeSessionEvents(record.sessionId, (event) => {
-        this.handleEvent(channelId, event);
+        this.handleEvent(guildId, event);
       })
     };
-    this.connections.set(channelId, connection);
+    this.connections.set(guildId, connection);
     return connection;
   }
 
   private async applyTitle(
     sessionId: string,
     title: string,
-    channelId: string
+    guildId: string
   ): Promise<void> {
     if (!this.controller.rename) return;
     try {
       await this.controller.rename({ sessionId, title });
-      this.writeDiagnostic('session-titled', { channelId, sessionId, title });
+      this.writeDiagnostic('session-titled', { guildId, sessionId, title });
     } catch (error) {
       this.logger.warn('failed to set DSH session title', {
-        channelId,
+        guildId,
         sessionId,
         title,
         error
@@ -489,9 +484,9 @@ export class LocalSessionBackend implements ChannelAdminBackend {
     }
   }
 
-  private workspaceFor(channelId: string): string {
-    if (!/^\d{5,}$/.test(channelId)) throw new Error('invalid Discord channel id');
-    const workspace = join(this.workspacesDir, channelId);
+  private workspaceFor(guildId: string): string {
+    if (!/^\d{5,}$/.test(guildId)) throw new Error('invalid Discord channel id');
+    const workspace = join(this.workspacesDir, guildId);
     mkdirSync(workspace, { recursive: true, mode: 0o700 });
     return workspace;
   }
@@ -512,9 +507,9 @@ export class LocalSessionBackend implements ChannelAdminBackend {
     }
   }
 
-  private async createSession(channelId: string, title: string): Promise<SessionRecord> {
+  private async createSession(guildId: string, title: string): Promise<SessionRecord> {
     if (this.ensurePreset) await this.ensurePreset();
-    const workspace = this.workspaceFor(channelId);
+    const workspace = this.workspaceFor(guildId);
     const value = await this.controller.create({
       cwd: workspace,
       agentPreset: this.presetId
@@ -526,7 +521,7 @@ export class LocalSessionBackend implements ChannelAdminBackend {
       );
     }
 
-    await this.applyTitle(value.sessionId, title, channelId);
+    await this.applyTitle(value.sessionId, title, guildId);
 
     const record: SessionRecord = {
       sessionId: value.sessionId,
@@ -534,33 +529,33 @@ export class LocalSessionBackend implements ChannelAdminBackend {
       cwd: workspace,
       updatedAt: Date.now()
     };
-    this.records.set(channelId, record);
+    this.records.set(guildId, record);
     saveSessionState(this.statePath, this.records);
     this.logger.info('created DSH session', {
-      channelId,
+      guildId,
       sessionId: value.sessionId,
       preset: this.presetId
     });
     return record;
   }
 
-  private failPending(channelId: string, error: unknown): void {
-    const pending = this.pending.get(channelId);
+  private failPending(guildId: string, error: unknown): void {
+    const pending = this.pending.get(guildId);
     if (!pending) return;
-    this.pending.delete(channelId);
+    this.pending.delete(guildId);
     clearTimeout(pending.timer);
     pending.reject(error);
   }
 
-  private retire(channelId: string): void {
-    const connection = this.connections.get(channelId);
+  private retire(guildId: string): void {
+    const connection = this.connections.get(guildId);
     if (connection) {
       connection.unsubscribe();
-      this.connections.delete(channelId);
+      this.connections.delete(guildId);
       this.onSessionRetired?.(connection.sessionId);
     }
-    this.failPending(channelId, new Error('DSH session retired'));
-    if (this.records.delete(channelId)) {
+    this.failPending(guildId, new Error('DSH session retired'));
+    if (this.records.delete(guildId)) {
       saveSessionState(this.statePath, this.records);
     }
   }

@@ -94,7 +94,10 @@ export const Config = z.object({
   replyTimeoutMs: z.number().default(120_000).volatile(),
   speechCooldownMs: z.number().default(30_000).volatile(),
   logLevel: z.string().default('info').volatile(),
-  videoPackage: z.string().default('').volatile()
+  videoPackage: z.string().default('').volatile(),
+  wakeQuietMs: z.number().default(15_000).volatile(),
+  wakeMaxDelayMs: z.number().default(90_000).volatile(),
+  backfillLimit: z.number().default(300).volatile()
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -178,6 +181,30 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
   const rawEffort = readVolatile<unknown>(raw.reasoningEffort, '');
   const rawVideoPackage = readVolatile<unknown>(raw.videoPackage, '');
   const rawOwnerUserId = readVolatile<unknown>(raw.ownerUserId, '');
+  const rawWakeQuietMs = readVolatile<unknown>(raw.wakeQuietMs, 15_000);
+  const wakeQuietMs =
+    typeof rawWakeQuietMs === 'number' &&
+    Number.isSafeInteger(rawWakeQuietMs) &&
+    rawWakeQuietMs >= 5_000 &&
+    rawWakeQuietMs <= 120_000
+      ? rawWakeQuietMs
+      : 15_000;
+  const rawWakeMaxDelayMs = readVolatile<unknown>(raw.wakeMaxDelayMs, 90_000);
+  const wakeMaxDelayMs =
+    typeof rawWakeMaxDelayMs === 'number' &&
+    Number.isSafeInteger(rawWakeMaxDelayMs) &&
+    rawWakeMaxDelayMs >= 30_000 &&
+    rawWakeMaxDelayMs <= 300_000
+      ? rawWakeMaxDelayMs
+      : 90_000;
+  const rawBackfillLimit = readVolatile<unknown>(raw.backfillLimit, 300);
+  const backfillLimit =
+    typeof rawBackfillLimit === 'number' &&
+    Number.isSafeInteger(rawBackfillLimit) &&
+    rawBackfillLimit >= 0 &&
+    rawBackfillLimit <= 1_000
+      ? rawBackfillLimit
+      : 300;
 
   return {
     videoPackage: typeof rawVideoPackage === 'string' ? rawVideoPackage.trim() : '',
@@ -189,7 +216,10 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
     speechCooldownMs,
     logLevel,
     ownerUserId:
-      typeof rawOwnerUserId === 'string' ? rawOwnerUserId.trim() : ''
+      typeof rawOwnerUserId === 'string' ? rawOwnerUserId.trim() : '',
+    wakeQuietMs,
+    wakeMaxDelayMs,
+    backfillLimit
   };
 }
 
@@ -527,11 +557,11 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
         controller: ctx.sessionController,
         subscribeSessionEvents: bus.subscribe,
         logger,
-        statePath: join(baseDir, 'sessions.json'),
+        statePath: join(baseDir, 'sessions-v2.json'),
         agentsDir: join(baseDir, 'agents'),
         workspacesDir: join(baseDir, 'workspaces'),
-        onSessionBound: (sessionId, channelId, workspace) => {
-          containerService.bindSession(sessionId, { channelId, workspace });
+        onSessionBound: (sessionId, guildId, workspace) => {
+          containerService.bindSession(sessionId, { scopeId: guildId, workspace });
         },
         onSessionRetired: (sessionId) => {
           containerService.unbindSession(sessionId);
@@ -571,6 +601,12 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
         modelSelection,
         commandStatusPath: join(baseDir, 'commands.json'),
         emojiIndexPath: join(baseDir, 'emoji-index.txt'),
+        wakeStatePath: join(baseDir, 'wake-state.json'),
+        wake: {
+          quietMs: settings.wakeQuietMs,
+          maxDelayMs: settings.wakeMaxDelayMs
+        },
+        backfillLimit: settings.backfillLimit,
         ...(videoPackageSpec === null ? {} : { videoJobs: {
           packageSpec: videoPackageSpec,
           cacheDir: join(baseDir, 'video-cache'),

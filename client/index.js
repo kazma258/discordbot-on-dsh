@@ -23,7 +23,10 @@ window.__ModuleLoader__.load({
       replyTimeoutMs: '120000',
       speechCooldownMs: '30000',
       logLevel: 'info',
-      videoPackage: ''
+      videoPackage: '',
+      wakeQuietMs: '15000',
+      wakeMaxDelayMs: '90000',
+      backfillLimit: '300'
     };
 
     var pageStyle = {
@@ -182,7 +185,16 @@ window.__ModuleLoader__.load({
           typeof current.speechCooldownMs === 'number' ? current.speechCooldownMs : 30000
         ),
         logLevel: typeof current.logLevel === 'string' && current.logLevel ? current.logLevel : 'info',
-        videoPackage: typeof current.videoPackage === 'string' ? current.videoPackage : ''
+        videoPackage: typeof current.videoPackage === 'string' ? current.videoPackage : '',
+        wakeQuietMs: String(
+          typeof current.wakeQuietMs === 'number' ? current.wakeQuietMs : 15000
+        ),
+        wakeMaxDelayMs: String(
+          typeof current.wakeMaxDelayMs === 'number' ? current.wakeMaxDelayMs : 90000
+        ),
+        backfillLimit: String(
+          typeof current.backfillLimit === 'number' ? current.backfillLimit : 300
+        )
       };
     }
 
@@ -527,6 +539,18 @@ window.__ModuleLoader__.load({
           if (!Number.isSafeInteger(cooldown) || cooldown < 0 || cooldown > 600000) {
             throw new Error('Speech cooldown 必須是 0–600000 的整數');
           }
+          var wakeQuiet = Number(draft.wakeQuietMs);
+          if (!Number.isSafeInteger(wakeQuiet) || wakeQuiet < 5000 || wakeQuiet > 120000) {
+            throw new Error('Wake quiet 必須是 5000–120000 的整數');
+          }
+          var wakeMaxDelay = Number(draft.wakeMaxDelayMs);
+          if (!Number.isSafeInteger(wakeMaxDelay) || wakeMaxDelay < 30000 || wakeMaxDelay > 300000) {
+            throw new Error('Wake max delay 必須是 30000–300000 的整數');
+          }
+          var backfillLimit = Number(draft.backfillLimit);
+          if (!Number.isSafeInteger(backfillLimit) || backfillLimit < 0 || backfillLimit > 1000) {
+            throw new Error('Backfill limit 必須是 0–1000 的整數');
+          }
 
           var values = [
             ['preset', draft.preset.trim() || 'discord-whale'],
@@ -536,7 +560,10 @@ window.__ModuleLoader__.load({
             ['replyTimeoutMs', timeout],
             ['speechCooldownMs', cooldown],
             ['logLevel', draft.logLevel || 'info'],
-            ['videoPackage', draft.videoPackage.trim()]
+            ['videoPackage', draft.videoPackage.trim()],
+            ['wakeQuietMs', wakeQuiet],
+            ['wakeMaxDelayMs', wakeMaxDelay],
+            ['backfillLimit', backfillLimit]
           ];
 
           for (var index = 0; index < values.length; index += 1) {
@@ -944,6 +971,48 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'warn' }, 'warn'),
                 h('option', { value: 'error' }, 'error')
               )
+            ),
+            h(Field, {
+              label: 'Wake Quiet (ms)',
+              hint: '最後一則訊息後多久沒有新訊息，才把累積的事件交給模型。'
+            },
+              h('input', {
+                type: 'number',
+                min: 5000,
+                max: 120000,
+                step: 1000,
+                value: draft.wakeQuietMs,
+                onChange: function (event) { setField('wakeQuietMs', event.target.value); },
+                style: inputStyle
+              })
+            ),
+            h(Field, {
+              label: 'Wake Max Delay (ms)',
+              hint: '從第一則待處理事件起算的最長等待；超過就強制喚醒。'
+            },
+              h('input', {
+                type: 'number',
+                min: 30000,
+                max: 300000,
+                step: 1000,
+                value: draft.wakeMaxDelayMs,
+                onChange: function (event) { setField('wakeMaxDelayMs', event.target.value); },
+                style: inputStyle
+              })
+            ),
+            h(Field, {
+              label: 'Backfill Limit',
+              hint: '重啟後每個頻道最多補抓幾則離線訊息；0 代表關閉補抓。'
+            },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 1000,
+                step: 50,
+                value: draft.backfillLimit,
+                onChange: function (event) { setField('backfillLimit', event.target.value); },
+                style: inputStyle
+              })
             ),
             h(Field, {
               label: 'Agent Preset',

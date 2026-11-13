@@ -15,3 +15,12 @@ export function formatSessionTitle(
   const channel = clean(channelName) || channelId;
   return `[${guild}]${channel}`.slice(0, 200);
 }
+
+/** One session per guild; individual events carry their channel name. */
+export function formatGuildSessionTitle(
+  guildName: string | null | undefined,
+  guildId: string
+): string {
+  const guild = clean(guildName) || guildId;
+  return `[${guild}]`.slice(0, 200);
+}

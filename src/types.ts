@@ -57,7 +57,7 @@ export interface ChannelErrorInfo {
 export interface ChannelRuntimeSnapshot {
   readonly session?: ChannelSessionInfo;
   readonly lastError?: ChannelErrorInfo;
-  /** True while a DSH turn is waiting for this channel. */
+  /** True while a DSH turn is waiting for this guild. */
   readonly pending: boolean;
 }
 
@@ -65,14 +65,14 @@ export interface ChannelRuntimeSnapshot {
  * Administrator-only controls a backend exposes to the Discord bridge.
  * Management commands run on the bridge side and never go through the model.
  */
-export interface ChannelAdminBackend extends MessageHandler {
+export interface GuildAdminBackend extends MessageHandler {
   /**
-   * Drop the channel -> session mapping and retire the live connection.
+   * Drop the guild -> session mapping and retire the live connection.
    * DSH session data is kept; the next message creates a fresh session.
-   * Returns true when the channel had anything to reset.
+   * Returns true when the guild had anything to reset.
    */
-  resetChannel(channelId: string): boolean;
-  channelSnapshot(channelId: string): ChannelRuntimeSnapshot;
+  resetGuild(guildId: string): boolean;
+  guildSnapshot(guildId: string): ChannelRuntimeSnapshot;
 }
 
 export interface ModelSelection {

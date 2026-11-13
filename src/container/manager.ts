@@ -15,11 +15,11 @@ interface ChannelState {
   timer?: NodeJS.Timeout;
 }
 
-const CHANNEL_ID = /^\d{5,}$/;
+const SCOPE_ID = /^\d{5,}$/;
 
-function channelContainerName(channelId: string): string {
-  if (!CHANNEL_ID.test(channelId)) throw new Error('invalid Discord channel id');
-  return `dsh-discord-${channelId}`;
+function scopeContainerName(scopeId: string): string {
+  if (!SCOPE_ID.test(scopeId)) throw new Error('invalid Discord guild id');
+  return `dsh-discord-${scopeId}`;
 }
 
 function directoryBytes(path: string): number {
@@ -55,8 +55,8 @@ export class ContainerManager {
     private readonly options: ContainerManagerOptions
   ) {}
 
-  private workspaceFor(channelId: string): string {
-    const workspace = join(this.options.workspaceRoot, channelId);
+  private workspaceFor(scopeId: string): string {
+    const workspace = join(this.options.workspaceRoot, scopeId);
     mkdirSync(workspace, { recursive: true, mode: 0o700 });
     return workspace;
   }
@@ -93,11 +93,11 @@ export class ContainerManager {
   }
 
   private async ensureChannel(
-    channelId: string,
+    scopeId: string,
     workspace: string
   ): Promise<ChannelState> {
-    const name = channelContainerName(channelId);
-    let state = this.channels.get(channelId);
+    const name = scopeContainerName(scopeId);
+    let state = this.channels.get(scopeId);
     if (state) {
       this.resetIdleTimer(state);
       return state;
@@ -116,10 +116,10 @@ export class ContainerManager {
       tmpfsSize: this.options.limits.tmpfsSize
     });
     state = { name, workspace };
-    this.channels.set(channelId, state);
+    this.channels.set(scopeId, state);
     this.resetIdleTimer(state);
     this.options.logger.info('Discord container ready', {
-      channelId,
+      scopeId,
       container: name
     });
     return state;
@@ -136,8 +136,8 @@ export class ContainerManager {
   private async stopChannel(state: ChannelState): Promise<void> {
     if (state.timer) clearTimeout(state.timer);
     state.timer = undefined;
-    for (const [channelId, current] of this.channels) {
-      if (current === state) this.channels.delete(channelId);
+    for (const [scopeId, current] of this.channels) {
+      if (current === state) this.channels.delete(scopeId);
     }
     try {
       await this.engine.stop(state.name);
@@ -150,22 +150,22 @@ export class ContainerManager {
   }
 
   private async withChannelLock<T>(
-    channelId: string,
+    scopeId: string,
     operation: () => Promise<T>
   ): Promise<T> {
-    const previous = this.locks.get(channelId) ?? Promise.resolve();
+    const previous = this.locks.get(scopeId) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
     const tail = previous.then(() => gate);
-    this.locks.set(channelId, tail);
+    this.locks.set(scopeId, tail);
     await previous;
     try {
       return await operation();
     } finally {
       release();
-      if (this.locks.get(channelId) === tail) this.locks.delete(channelId);
+      if (this.locks.get(scopeId) === tail) this.locks.delete(scopeId);
     }
   }
 
@@ -176,32 +176,32 @@ export class ContainerManager {
   ): Promise<ExecResult> {
     const binding = this.bindingFor(sessionId);
     if (this.disposed) throw new Error('container manager is disposed');
-    const workspace = binding.workspace || this.workspaceFor(binding.channelId);
-    return this.withChannelLock(binding.channelId, async () => {
-      const current = this.channels.get(binding.channelId);
+    const workspace = binding.workspace || this.workspaceFor(binding.scopeId);
+    return this.withChannelLock(binding.scopeId, async () => {
+      const current = this.channels.get(binding.scopeId);
       if (current && current.workspace !== workspace) {
-        await this.restart(binding.channelId);
+        await this.restart(binding.scopeId);
       }
-      const state = await this.ensureChannel(binding.channelId, workspace);
+      const state = await this.ensureChannel(binding.scopeId, workspace);
       let result: ExecResult;
       try {
         result = await this.engine.exec(state.name, argv, options);
       } catch (error) {
-        await this.restart(binding.channelId);
+        await this.restart(binding.scopeId);
         throw error;
       }
       this.resetIdleTimer(state);
       if (result.timedOut) {
-        await this.restart(binding.channelId);
-        throw new Error('container command timed out; the channel container was restarted');
+        await this.restart(binding.scopeId);
+        throw new Error('container command timed out; the guild container was restarted');
       }
       return result;
     });
   }
 
-  async restart(channelId: string): Promise<void> {
-    const state = this.channels.get(channelId);
-    this.channels.delete(channelId);
+  async restart(scopeId: string): Promise<void> {
+    const state = this.channels.get(scopeId);
+    this.channels.delete(scopeId);
     if (!state) return;
     if (state.timer) clearTimeout(state.timer);
     try {

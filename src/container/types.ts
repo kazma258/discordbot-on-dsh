@@ -68,6 +68,7 @@ export interface ContainerManagerOptions {
 }
 
 export interface SessionBinding {
-  readonly channelId: string;
+  /** Guild id: one container and one workspace per Discord guild. */
+  readonly scopeId: string;
   readonly workspace: string;
 }

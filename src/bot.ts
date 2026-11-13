@@ -28,6 +28,7 @@ import {
   type StatusSnapshot
 } from './commands.js';
 import type { DiscordPluginConfig } from './config.js';
+import { backfillGuild, type BackfillChannelLike } from './backfill.js';
 import type { Logger } from './logger.js';
 import type { ChannelModeStore } from './mode.js';
 import {
@@ -50,8 +51,11 @@ import {
   type GuildEmojiInfo,
   type GuildEmojiSource
 } from './guild-emojis.js';
-import { formatSessionTitle } from './title.js';
-import type { ChannelAdminBackend, IncomingDiscordMessage } from './types.js';
+import { formatWakeSnapshot } from './prompt.js';
+import { formatGuildSessionTitle } from './title.js';
+import { WakeStateStore, type WakeEvent } from './wake-state.js';
+import { WakeScheduler } from './wake-scheduler.js';
+import type { GuildAdminBackend, IncomingDiscordMessage } from './types.js';
 import { VideoAnalyzer, type VideoAnalysis } from './video/analyzer.js';
 import { VideoJobManager, type VideoJob } from './video/jobs.js';
 import { extractVideoLink } from './video/links.js';
@@ -61,6 +65,10 @@ function displayName(user: Pick<User, 'globalName' | 'username'>): string {
 }
 
 export const TAGGED_SILENT_FALLBACK = '？';
+
+/** A wake batch is retried a few times before it is dropped to unblock the guild. */
+const MAX_WAKE_RETRIES = 3;
+const WAKE_RETRY_DELAY_MS = 5_000;
 
 /** Prompt note for `/silent` channels: read the message, never answer it. */
 export const SILENT_MODE_NOTE =
@@ -125,6 +133,10 @@ export class DiscordBridge {
   private applicationEmojis = new Map<string, ApplicationEmojiInfo>();
   private applicationEmojiPromptText?: string;
   private guildEmojis = new Map<string, GuildEmojiInfo>();
+  private readonly wakeState: WakeStateStore;
+  private readonly wakeScheduler: WakeScheduler;
+  private readonly wakeFailures = new Map<string, number>();
+  private backfillGateOpen = true;
   private readonly videoJobs?: VideoJobManager;
   private readonly commandStatus: Record<
     string,
@@ -133,7 +145,7 @@ export class DiscordBridge {
 
   constructor(
     private readonly config: DiscordPluginConfig,
-    private readonly handler: ChannelAdminBackend,
+    private readonly handler: GuildAdminBackend,
     private readonly access: ChannelAccessStore,
     private readonly modes: ChannelModeStore,
     private readonly logger: Logger
@@ -160,6 +172,10 @@ export class DiscordBridge {
         onComplete: (job, result) => this.deliverVideoResult(job, result)
       });
     }
+
+    this.wakeState = new WakeStateStore(config.wakeStatePath, logger);
+    this.wakeState.load();
+    this.wakeScheduler = new WakeScheduler({ window: config.wake });
 
     this.client = new Client({
       intents: [
@@ -197,6 +213,7 @@ export class DiscordBridge {
       this.logger.info('Discord connected', { user: client.user.tag });
       void this.loadApplicationEmojis();
       void this.registerCommandsForAllGuilds();
+      void this.initializeWake();
     });
   }
 
@@ -274,7 +291,118 @@ export class DiscordBridge {
     }
   }
 
+  /**
+   * Restore pending events on startup and backfill what arrived while offline.
+   * The scheduler stays closed until backfill finishes, so no wake can advance
+   * a channel's watermark past an older offline message.
+   */
+  private async initializeWake(): Promise<void> {
+    if (this.config.backfillLimit <= 0) return;
+    this.backfillGateOpen = false;
+    try {
+      for (const guild of this.client.guilds.cache.values()) {
+        const channels: BackfillChannelLike<Message>[] = [];
+        for (const channelId of this.access.enabledChannels()) {
+          const channel = guild.channels.cache.get(channelId);
+          if (channel !== undefined && channel.isTextBased()) {
+            channels.push(channel as unknown as BackfillChannelLike<Message>);
+          }
+        }
+        if (channels.length === 0) continue;
+        const result = await backfillGuild<Message>({
+          guildId: guild.id,
+          channels,
+          watermark: (channelId) => this.wakeState.watermark(guild.id, channelId),
+          toEvent: (message, channel) => this.toBackfillEvent(guild.id, message, channel.name),
+          maxMessages: this.config.backfillLimit,
+          logger: this.logger
+        });
+        for (const event of result.events) this.wakeState.add(event);
+        if (result.skippedOld > 0) {
+          this.logger.warn('backfill skipped messages older than the retention window', {
+            guildId: guild.id,
+            skipped: result.skippedOld
+          });
+        }
+        for (const warning of result.warnings) {
+          this.logger.warn('backfill warning', { guildId: guild.id, warning });
+        }
+      }
+    } catch (error) {
+      this.logger.warn('backfill failed; continuing with live events only', { error });
+    } finally {
+      this.backfillGateOpen = true;
+    }
+
+    for (const guild of this.client.guilds.cache.values()) {
+      if (this.wakeState.pendingCount(guild.id) > 0) {
+        this.wakeScheduler.note(guild.id, { replyRequired: false }, () => {
+          void this.flushGuild(guild.id);
+        });
+      }
+    }
+    this.logger.info('wake backfill complete');
+  }
+
+  /** Rebuild a WakeEvent from an offline message (no reference fetch on purpose). */
+  private async toBackfillEvent(
+    guildId: string,
+    message: Message,
+    channelName: string
+  ): Promise<WakeEvent | null> {
+    if (message.author.bot || message.system || message.guildId !== guildId) return null;
+    if (!this.access.isEnabled(message.channelId)) return null;
+
+    const botId = this.client.user?.id;
+    const mentionedBot = botId
+      ? message.mentions.users.has(botId) || new RegExp(`<@!?${botId}>`).test(message.content)
+      : false;
+    const repliedToBot = botId !== undefined && message.mentions.repliedUser?.id === botId;
+    const decision = classifyMessage({
+      guildId,
+      channelId: message.channelId,
+      authorIsBot: false,
+      mentionedBot,
+      repliedToBot,
+      accessEnabled: true
+    });
+    if (decision.action === 'ignore') return null;
+
+    const repliedUser = message.mentions.repliedUser;
+    const replyTo =
+      repliedUser === null || repliedUser === undefined
+        ? null
+        : { authorName: displayName(repliedUser), authorId: repliedUser.id };
+    const mentions = new Map<string, string>();
+    for (const user of message.mentions.users.values()) {
+      mentions.set(user.id, displayName(user));
+    }
+    const authorName = message.member?.displayName ?? displayName(message.author);
+    const text = formatDiscordMessage({
+      authorName,
+      authorId: message.author.id,
+      createdAt: message.createdAt,
+      messageId: message.id,
+      content: message.content,
+      replyTo,
+      media: this.mediaOf(message),
+      mentions
+    });
+    return {
+      guildId,
+      channelId: message.channelId,
+      channelName,
+      messageId: message.id,
+      authorId: message.author.id,
+      authorName,
+      createdAt: message.createdAt.toISOString(),
+      text,
+      replyRequired: decision.replyRequired
+    };
+  }
+
   async stop(): Promise<void> {
+    this.wakeScheduler.cancelAll();
     this.videoJobs?.dispose();
     await this.client.destroy();
   }
@@ -418,15 +546,21 @@ export class DiscordBridge {
     }
 
     const channelId = interaction.channelId;
+    const guildId = interaction.guildId ?? '';
 
     if (name === 'reset') {
-      const hadSession = this.handler.resetChannel(channelId);
+      const hadSession = this.handler.resetGuild(guildId);
+      // Pending events are dropped, but their watermarks stay so a reset does
+      // not replay everything the model already saw.
+      this.wakeState.clearGuild(guildId);
+      this.wakeScheduler.cancel(guildId);
+      this.wakeFailures.delete(guildId);
       // The next session must not inherit this channel's cooldown receipts.
       this.lastSpokenAt.delete(channelId);
       this.deliveryStatus.delete(channelId);
       await interaction.reply({ content: buildResetReply(hadSession), ephemeral: true });
-      this.logger.info('channel session reset requested', {
-        guildId: interaction.guildId,
+      this.logger.info('guild session reset requested', {
+        guildId,
         channelId,
         userId: interaction.user.id,
         hadSession
@@ -435,7 +569,7 @@ export class DiscordBridge {
     }
 
     if (name === 'status') {
-      const snapshot = this.handler.channelSnapshot(channelId);
+      const snapshot = this.handler.guildSnapshot(guildId);
       const modelSelection = this.config.modelSelection;
       const status: StatusSnapshot = {
         accessEnabled: this.access.isEnabled(channelId),
@@ -447,11 +581,9 @@ export class DiscordBridge {
           ? {}
           : {
               sessionId: snapshot.session.sessionId,
-              sessionTitle: formatSessionTitle(
+              sessionTitle: formatGuildSessionTitle(
                 interaction.guild?.name,
-                this.channelName(interaction.channel, channelId),
-                interaction.guildId ?? '',
-                channelId
+                guildId
               ),
               sessionUpdatedAt: snapshot.session.updatedAt,
               connected: snapshot.session.connected
@@ -638,80 +770,197 @@ export class DiscordBridge {
       return;
     }
 
-    const coolingDown =
-      !decision.replyRequired &&
-      isOptionalReplyCoolingDown(
-        this.lastSpokenAt.get(message.channelId),
-        Date.now(),
-        this.config.speechCooldownMs
-      );
-    const deliveryNote = silent
-      ? SILENT_MODE_NOTE
-      : formatDeliveryStatus(this.deliveryStatus.get(message.channelId));
-    this.deliveryStatus.delete(message.channelId);
-    const incoming: IncomingDiscordMessage = {
+    const event: WakeEvent = {
       guildId,
-      guildName,
       channelId: message.channelId,
       channelName,
       messageId: message.id,
       authorId: message.author.id,
       authorName,
-      createdAt: message.createdAt,
+      createdAt: message.createdAt.toISOString(),
       text,
       // A silent channel must not force an answer, even on an @mention.
-      replyRequired: silent ? false : decision.replyRequired,
-      cooldownActive: coolingDown || silent,
-      ...(deliveryNote ? { deliveryNote } : {})
+      replyRequired: silent ? false : decision.replyRequired
     };
-
-    const reply = await this.handler.onMessage(incoming);
-    const deliver = shouldDeliverReply({
-      silent,
-      replyRequired: decision.replyRequired,
-      coolingDown
-    });
-    const outbound = deliver ? outboundReply(reply, decision.replyRequired) : null;
-    if (outbound === null) {
-      if (!deliver) {
-        if (typeof reply === 'string' && reply.trim() !== '') {
-          this.deliveryStatus.set(message.channelId, 'unsent');
-        }
-        this.logger.info(
-          silent
-            ? 'silent channel kept the reply out of Discord'
-            : 'suppressed optional reply by speech cooldown',
-          {
-            channelId: message.channelId,
-            messageId: message.id,
-            cooldownMs: this.config.speechCooldownMs
-          }
-        );
-      }
-      return;
-    }
-    const rendered = renderEmojiText(outbound, this.applicationEmojis, this.guildEmojis);
-
-    if (decision.replyRequired && (typeof reply !== 'string' || reply.trim() === '')) {
-      this.logger.warn('tagged message produced no reply; sending fallback', {
+    if (!this.wakeState.add(event)) {
+      this.logger.debug('duplicate Discord event ignored', {
         channelId: message.channelId,
         messageId: message.id
       });
+      return;
+    }
+    this.wakeScheduler.note(
+      guildId,
+      { replyRequired: event.replyRequired, gateClosed: !this.backfillGateOpen },
+      () => {
+        void this.flushGuild(guildId);
+      }
+    );
+  }
+
+  /**
+   * Hand one accumulated batch to the model. Events stay persisted until the
+   * turn succeeds, so a crash inside the quiet window cannot lose messages.
+   */
+  private async flushGuild(guildId: string): Promise<void> {
+    if (!this.backfillGateOpen) return;
+    const events = this.collectPending(guildId);
+    if (events.length === 0) return;
+
+    const idsByChannel = new Map<string, string[]>();
+    for (const event of events) {
+      const ids = idsByChannel.get(event.channelId) ?? [];
+      ids.push(event.messageId);
+      idsByChannel.set(event.channelId, ids);
+    }
+    for (const [channelId, ids] of idsByChannel) {
+      this.wakeState.markInFlight(guildId, channelId, ids);
     }
 
-    const channel = message.channel as GuildTextBasedChannel;
-    if (!channel.isTextBased()) return;
+    const replyRequired = events.some((event) => event.replyRequired);
+    const target = this.pickTarget(events, replyRequired);
+    const guildName = this.client.guilds.cache.get(guildId)?.name ?? guildId;
+    const incoming: IncomingDiscordMessage = {
+      guildId,
+      guildName,
+      channelId: target.channelId,
+      channelName: target.channelName,
+      messageId: `wake:${guildId}:${events[events.length - 1]?.messageId ?? ''}`,
+      authorId: 'bridge',
+      authorName: 'bridge',
+      createdAt: new Date(),
+      text: formatWakeSnapshot(events),
+      replyRequired,
+      cooldownActive: this.modes.isSilent(target.channelId)
+    };
 
+    let reply: string | null = null;
     try {
-      await sendReply(this.asSendable(channel), rendered, {
+      reply = await this.handler.onMessage(incoming);
+    } catch (error) {
+      this.handleWakeFailure(guildId, idsByChannel, error);
+      return;
+    }
+    for (const [channelId, ids] of idsByChannel) {
+      this.wakeState.commit(guildId, channelId, ids);
+    }
+    this.wakeFailures.delete(guildId);
+    await this.deliverWakeReply(target.channelId, reply, replyRequired);
+  }
+
+  /** Read every pending event of a guild in time order. */
+  private collectPending(guildId: string): WakeEvent[] {
+    const events: WakeEvent[] = [];
+    for (const channelId of this.wakeState.channels(guildId)) {
+      events.push(...this.wakeState.pending(guildId, channelId));
+    }
+    return events.sort((left, right) => {
+      if (left.createdAt === right.createdAt) return 0;
+      return left.createdAt < right.createdAt ? -1 : 1;
+    });
+  }
+
+  /**
+   * One wake produces one reply to one channel: a required reply goes to the
+   * last @-mention, otherwise the last non-silent channel wins.
+   */
+  private pickTarget(
+    events: readonly WakeEvent[],
+    replyRequired: boolean
+  ): { channelId: string; channelName: string } {
+    const last = events[events.length - 1];
+    if (replyRequired) {
+      const required = [...events].reverse().find((event) => event.replyRequired);
+      if (required !== undefined) {
+        return { channelId: required.channelId, channelName: required.channelName };
+      }
+    }
+    const open = [...events].reverse().find((event) => !this.modes.isSilent(event.channelId));
+    if (open !== undefined) {
+      return { channelId: open.channelId, channelName: open.channelName };
+    }
+    return {
+      channelId: last?.channelId ?? '',
+      channelName: last?.channelName ?? ''
+    };
+  }
+
+  private handleWakeFailure(
+    guildId: string,
+    idsByChannel: ReadonlyMap<string, readonly string[]>,
+    error: unknown
+  ): void {
+    for (const [channelId, ids] of idsByChannel) {
+      this.wakeState.release(guildId, channelId, ids);
+    }
+    const failures = (this.wakeFailures.get(guildId) ?? 0) + 1;
+    this.wakeFailures.set(guildId, failures);
+    this.logger.error('wake turn failed; events stay queued', {
+      guildId,
+      attempt: failures,
+      error
+    });
+    if (failures > MAX_WAKE_RETRIES) {
+      // One broken turn must not wedge the guild forever.
+      for (const [channelId, ids] of idsByChannel) {
+        this.wakeState.commit(guildId, channelId, ids);
+      }
+      this.wakeFailures.delete(guildId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void this.flushGuild(guildId);
+    }, WAKE_RETRY_DELAY_MS);
+    timer.unref();
+  }
+
+  private async deliverWakeReply(
+    channelId: string,
+    reply: string | null,
+    replyRequired: boolean
+  ): Promise<void> {
+    const silent = this.modes.isSilent(channelId);
+    const coolingDown =
+      !replyRequired &&
+      isOptionalReplyCoolingDown(
+        this.lastSpokenAt.get(channelId),
+        Date.now(),
+        this.config.speechCooldownMs
+      );
+    const deliver = shouldDeliverReply({ silent, replyRequired, coolingDown });
+    const outbound = deliver ? outboundReply(reply, replyRequired) : null;
+    if (outbound === null) {
+      if (!deliver && typeof reply === 'string' && reply.trim() !== '') {
+        this.deliveryStatus.set(channelId, 'unsent');
+      }
+      this.logger.info(
+        silent
+          ? 'silent channel kept the reply out of Discord'
+          : 'suppressed optional reply by speech cooldown',
+        { channelId, cooldownMs: this.config.speechCooldownMs }
+      );
+      return;
+    }
+
+    const rendered = renderEmojiText(outbound, this.applicationEmojis, this.guildEmojis);
+    if (replyRequired && (typeof reply !== 'string' || reply.trim() === '')) {
+      this.logger.warn('wake batch required a reply; sending fallback', { channelId });
+    }
+    const channel = await this.client.channels.fetch(channelId).catch((error: unknown) => {
+      this.logger.warn('wake reply target channel is not available', { channelId, error });
+      return null;
+    });
+    if (channel === null || !channel.isTextBased()) return;
+    try {
+      await sendReply(this.asSendable(channel as GuildTextBasedChannel), rendered, {
         logger: this.logger
       });
     } catch (error) {
-      this.deliveryStatus.set(message.channelId, 'failed');
+      this.deliveryStatus.set(channelId, 'failed');
       throw error;
     }
-    this.lastSpokenAt.set(message.channelId, Date.now());
-    this.deliveryStatus.set(message.channelId, 'sent');
+    this.lastSpokenAt.set(channelId, Date.now());
+    this.deliveryStatus.set(channelId, 'sent');
   }
 
   private async replyVideoQueueFull(message: Message): Promise<void> {

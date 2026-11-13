@@ -10,7 +10,7 @@ import type { DiscordPluginConfig } from '../src/config.js';
 import { createLogger } from '../src/logger.js';
 import { ChannelModeStore } from '../src/mode.js';
 import type {
-  ChannelAdminBackend,
+  GuildAdminBackend,
   ChannelRuntimeSnapshot,
   IncomingDiscordMessage
 } from '../src/types.js';
@@ -23,7 +23,7 @@ const OWNER = '555555555555555555';
 
 const logger = createLogger({ level: 'error', sink: () => undefined });
 
-class FakeBackend implements ChannelAdminBackend {
+class FakeBackend implements GuildAdminBackend {
   readonly resets: string[] = [];
   snapshot: ChannelRuntimeSnapshot = { pending: false };
 
@@ -31,12 +31,12 @@ class FakeBackend implements ChannelAdminBackend {
     return null;
   }
 
-  resetChannel(channelId: string): boolean {
-    this.resets.push(channelId);
+  resetGuild(guildId: string): boolean {
+    this.resets.push(guildId);
     return true;
   }
 
-  channelSnapshot(_channelId: string): ChannelRuntimeSnapshot {
+  guildSnapshot(_guildId: string): ChannelRuntimeSnapshot {
     return this.snapshot;
   }
 }
@@ -97,6 +97,9 @@ function withBridge(
       replyTimeoutMs: 5_000,
       speechCooldownMs: 30_000,
       emojiIndexPath: join(directory, 'emoji-index.txt'),
+      wakeStatePath: join(directory, 'wake-state.json'),
+      wake: { quietMs: 15_000, maxDelayMs: 90_000 },
+      backfillLimit: 0,
       ...config
     };
     const bridge = new DiscordBridge(fullConfig, backend, access, modes, logger);
@@ -143,7 +146,7 @@ describe('DiscordBridge management commands', () => {
 
       await dispatch(interaction);
 
-      expect(backend.resets).toEqual([CHANNEL]);
+      expect(backend.resets).toEqual([GUILD]);
       expect(interaction.replies).toHaveLength(1);
       expect(interaction.replies[0]?.content).toContain('已重置');
       expect(interaction.replies[0]?.ephemeral).toBe(true);
@@ -160,7 +163,7 @@ describe('DiscordBridge management commands', () => {
 
       await dispatch(interaction);
 
-      expect(backend.resets).toEqual([CHANNEL]);
+      expect(backend.resets).toEqual([GUILD]);
       expect(interaction.replies[0]?.content).toContain('已重置');
 
       const stranger = makeInteraction({
@@ -203,7 +206,7 @@ describe('DiscordBridge management commands', () => {
 
         const content = interaction.replies[0]?.content ?? '';
         expect(interaction.replies[0]?.ephemeral).toBe(true);
-        expect(content).toContain('Session：[Test Guild]general（已連線）');
+        expect(content).toContain('Session：[Test Guild]（已連線）');
         expect(content).toContain('Session ID：`session-xyz`');
         expect(content).toContain('Preset：discord-whale');
         expect(content).toContain('dsh-opencode-go/deepseek-v4.1-flash（reasoning effort：low）');

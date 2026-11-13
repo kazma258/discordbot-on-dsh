@@ -153,7 +153,7 @@ export class ContainerToolService {
     );
     if (result.exitCode === 124) {
       const binding = this.binding(sessionId);
-      await this.manager().restart(binding.channelId);
+      await this.manager().restart(binding.scopeId);
       throw new Error('container command timed out; the channel container was restarted');
     }
     return result;
