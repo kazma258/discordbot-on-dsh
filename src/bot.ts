@@ -5,6 +5,7 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  type ChatInputCommandInteraction,
   type Guild,
   type GuildTextBasedChannel,
   type Interaction,
@@ -14,28 +15,43 @@ import {
 
 import type { ChannelAccessStore } from './access.js';
 import {
-  ACCESS_COMMAND_NAMES,
-  buildAccessCommand,
+  allCommandBuilders,
+  buildResetReply,
+  buildSilentReply,
+  buildStatusMessage,
+  canManageChannel,
+  isAccessCommandName,
+  isAdminCommandName,
   isAdministrator,
-  resolveAccessMode
+  resolveAccessMode,
+  type AdminCommandName,
+  type StatusSnapshot
 } from './commands.js';
 import type { DiscordPluginConfig } from './config.js';
 import type { Logger } from './logger.js';
+import type { ChannelModeStore } from './mode.js';
 import {
   formatDiscordMessage,
   type MessageMedia,
   type ReplyTarget
 } from './normalize.js';
-import { classifyMessage } from './policy.js';
+import { classifyMessage, shouldDeliverReply } from './policy.js';
 import { sendReply, type SendableChannel } from './sender.js';
 import { APPLICATION_EMOJI_NOTES } from './emoji-catalog.js';
 import {
   applicationEmojiPrompt,
   buildApplicationEmojiMap,
-  renderApplicationEmojis,
   type ApplicationEmojiInfo
 } from './emoji.js';
-import type { IncomingDiscordMessage, MessageHandler } from './types.js';
+import {
+  buildGuildEmojiMap,
+  guildEmojiPromptLines,
+  renderEmojiText,
+  type GuildEmojiInfo,
+  type GuildEmojiSource
+} from './guild-emojis.js';
+import { formatSessionTitle } from './title.js';
+import type { ChannelAdminBackend, IncomingDiscordMessage } from './types.js';
 import { VideoAnalyzer, type VideoAnalysis } from './video/analyzer.js';
 import { VideoJobManager, type VideoJob } from './video/jobs.js';
 import { extractVideoLink } from './video/links.js';
@@ -45,6 +61,10 @@ function displayName(user: Pick<User, 'globalName' | 'username'>): string {
 }
 
 export const TAGGED_SILENT_FALLBACK = '？';
+
+/** Prompt note for `/silent` channels: read the message, never answer it. */
+export const SILENT_MODE_NOTE =
+  '[靜默模式] 此頻道目前靜默：只記錄上下文，不要回覆；最終只輸出 [SILENT]。';
 
 export type DeliveryStatus = 'sent' | 'unsent' | 'failed';
 
@@ -104,6 +124,7 @@ export class DiscordBridge {
   private readonly deliveryStatus = new Map<string, DeliveryStatus>();
   private applicationEmojis = new Map<string, ApplicationEmojiInfo>();
   private applicationEmojiPromptText?: string;
+  private guildEmojis = new Map<string, GuildEmojiInfo>();
   private readonly videoJobs?: VideoJobManager;
   private readonly commandStatus: Record<
     string,
@@ -112,8 +133,9 @@ export class DiscordBridge {
 
   constructor(
     private readonly config: DiscordPluginConfig,
-    private readonly handler: MessageHandler,
+    private readonly handler: ChannelAdminBackend,
     private readonly access: ChannelAccessStore,
+    private readonly modes: ChannelModeStore,
     private readonly logger: Logger
   ) {
     const video = config.videoJobs;
@@ -189,10 +211,12 @@ export class DiscordBridge {
       const fetched = await application.emojis.fetch();
       this.applicationEmojis = buildApplicationEmojiMap(fetched.values(), APPLICATION_EMOJI_NOTES);
       this.applicationEmojiPromptText = applicationEmojiPrompt(this.applicationEmojis);
-      this.writeEmojiIndex(this.applicationEmojiPromptText);
+      await this.loadGuildEmojis();
+      this.writeEmojiIndex();
       this.logger.info('loaded application emojis', {
         count: this.applicationEmojis.size,
-        described: [...this.applicationEmojis.values()].filter((emoji) => emoji.localNote).length
+        described: [...this.applicationEmojis.values()].filter((emoji) => emoji.localNote).length,
+        guildEmojis: this.guildEmojis.size
       });
     } catch (error) {
       this.logger.warn('failed to load application emojis', { error });
@@ -200,14 +224,48 @@ export class DiscordBridge {
   }
 
   /**
-   * Publish the rendered catalog for the preset's prompt-variable row. That row
-   * injects one copy per model request, so the catalog must not ride on user
-   * messages, where it would accumulate in session history.
+   * Collect the emojis of every guild the bot is in. A failed fetch for one
+   * guild must not hide the others, so each guild is fetched independently.
    */
-  private writeEmojiIndex(text: string | undefined): void {
+  private async loadGuildEmojis(): Promise<void> {
+    const sources: GuildEmojiSource[] = [];
+    for (const guild of this.client.guilds.cache.values()) {
+      try {
+        const emojis = await guild.emojis.fetch();
+        sources.push({
+          guildId: guild.id,
+          emojis: [...emojis.values()].map((emoji) => ({
+            id: emoji.id,
+            name: emoji.name,
+            animated: emoji.animated,
+            available: emoji.available
+          }))
+        });
+      } catch (error) {
+        this.logger.debug('could not fetch guild emojis', { guildId: guild.id, error });
+      }
+    }
+    this.guildEmojis = buildGuildEmojiMap(sources);
+  }
+
+  /**
+   * Publish the rendered catalogs for the preset's prompt-variable row. That
+   * row injects one copy per model request, so the catalogs must not ride on
+   * user messages, where they would accumulate in session history.
+   */
+  private writeEmojiIndex(): void {
     try {
+      const lines: string[] = [];
+      if (this.applicationEmojiPromptText !== undefined) {
+        lines.push(this.applicationEmojiPromptText);
+      }
+      const guild = guildEmojiPromptLines(this.guildEmojis);
+      if (guild.lines.length > 0) {
+        lines.push('[可用伺服器表情]', ...guild.lines);
+        if (guild.truncated) lines.push('（伺服器 emoji 只列出部分。）');
+      }
       mkdirSync(dirname(this.config.emojiIndexPath), { recursive: true });
-      writeFileSync(this.config.emojiIndexPath, text === undefined ? '' : `${text}\n`, {
+      writeFileSync(this.config.emojiIndexPath, lines.length === 0 ? '' : `${lines.join('\n')}\n`, {
         encoding: 'utf8',
         mode: 0o600
       });
@@ -230,21 +288,22 @@ export class DiscordBridge {
   private async registerCommands(guild: Guild): Promise<void> {
     try {
       const existing = await guild.commands.fetch();
-      for (const name of ACCESS_COMMAND_NAMES) {
+      for (const builder of allCommandBuilders()) {
+        const name = builder.name;
         if (existing.some((command) => command.name === name)) {
           this.recordCommandStatus(guild.id, name, 'existing');
           continue;
         }
         try {
-          await guild.commands.create(buildAccessCommand(name));
+          await guild.commands.create(builder);
           this.recordCommandStatus(guild.id, name, 'created');
-          this.logger.info('registered Discord access command', {
+          this.logger.info('registered Discord command', {
             guildId: guild.id,
             name
           });
         } catch (error) {
           this.recordCommandStatus(guild.id, name, 'error', error);
-          this.logger.warn('failed to register Discord access command', {
+          this.logger.warn('failed to register Discord command', {
             guildId: guild.id,
             name,
             error
@@ -292,9 +351,19 @@ export class DiscordBridge {
 
   private async handleInteraction(interaction: Interaction): Promise<void> {
     if (!interaction.isChatInputCommand()) return;
-    if (!(ACCESS_COMMAND_NAMES as readonly string[]).includes(interaction.commandName)) {
+    const name = interaction.commandName;
+    if (isAccessCommandName(name)) {
+      await this.handleAccessCommand(interaction);
       return;
     }
+    if (isAdminCommandName(name)) {
+      await this.handleAdminCommand(interaction, name);
+    }
+  }
+
+  private async handleAccessCommand(
+    interaction: ChatInputCommandInteraction
+  ): Promise<void> {
     if (!interaction.inGuild() || !interaction.channelId) {
       await interaction.reply({ content: '這個指令只能在伺服器頻道使用。', ephemeral: true });
       return;
@@ -319,6 +388,106 @@ export class DiscordBridge {
       mode,
       userId: interaction.user.id
     });
+  }
+
+  /**
+   * Management commands are executed by the bridge, not by the model: a member
+   * cannot talk the bot into resetting a session or muting a channel.
+   */
+  private async handleAdminCommand(
+    interaction: ChatInputCommandInteraction,
+    name: AdminCommandName
+  ): Promise<void> {
+    if (!interaction.inGuild() || !interaction.channelId) {
+      await interaction.reply({ content: '這個指令只能在伺服器頻道使用。', ephemeral: true });
+      return;
+    }
+    const allowed = canManageChannel({
+      userId: interaction.user.id,
+      isAdministrator: isAdministrator(interaction.memberPermissions),
+      ...(this.config.ownerUserId === undefined
+        ? {}
+        : { ownerUserId: this.config.ownerUserId })
+    });
+    if (!allowed) {
+      await interaction.reply({
+        content: '只有管理員或設定的擁有者可以使用管理命令。',
+        ephemeral: true
+      });
+      return;
+    }
+
+    const channelId = interaction.channelId;
+
+    if (name === 'reset') {
+      const hadSession = this.handler.resetChannel(channelId);
+      // The next session must not inherit this channel's cooldown receipts.
+      this.lastSpokenAt.delete(channelId);
+      this.deliveryStatus.delete(channelId);
+      await interaction.reply({ content: buildResetReply(hadSession), ephemeral: true });
+      this.logger.info('channel session reset requested', {
+        guildId: interaction.guildId,
+        channelId,
+        userId: interaction.user.id,
+        hadSession
+      });
+      return;
+    }
+
+    if (name === 'status') {
+      const snapshot = this.handler.channelSnapshot(channelId);
+      const modelSelection = this.config.modelSelection;
+      const status: StatusSnapshot = {
+        accessEnabled: this.access.isEnabled(channelId),
+        silent: this.modes.isSilent(channelId),
+        preset: this.config.presetId,
+        speechCooldownMs: this.config.speechCooldownMs,
+        pending: snapshot.pending,
+        ...(snapshot.session === undefined
+          ? {}
+          : {
+              sessionId: snapshot.session.sessionId,
+              sessionTitle: formatSessionTitle(
+                interaction.guild?.name,
+                this.channelName(interaction.channel, channelId),
+                interaction.guildId ?? '',
+                channelId
+              ),
+              sessionUpdatedAt: snapshot.session.updatedAt,
+              connected: snapshot.session.connected
+            }),
+        ...(snapshot.lastError === undefined ? {} : { lastError: snapshot.lastError }),
+        ...(modelSelection === undefined
+          ? {}
+          : {
+              provider: modelSelection.provider,
+              model: modelSelection.model,
+              ...(modelSelection.reasoningEffort === undefined
+                ? {}
+                : { reasoningEffort: modelSelection.reasoningEffort })
+            })
+      };
+      await interaction.reply({ content: buildStatusMessage(status), ephemeral: true });
+      return;
+    }
+
+    const silent = name === 'silent';
+    this.modes.setSilent(channelId, silent);
+    await interaction.reply({ content: buildSilentReply(silent), ephemeral: true });
+    this.logger.info('channel silent mode changed', {
+      guildId: interaction.guildId,
+      channelId,
+      silent,
+      userId: interaction.user.id
+    });
+  }
+
+  private channelName(
+    channel: ChatInputCommandInteraction['channel'],
+    fallback: string
+  ): string {
+    if (channel === null) return fallback;
+    return 'name' in channel && typeof channel.name === 'string' ? channel.name : fallback;
   }
 
   private async isReplyToBot(message: Message): Promise<boolean> {
@@ -388,6 +557,10 @@ export class DiscordBridge {
     if (!guildId) return;
 
     if (!this.access.isEnabled(message.channelId)) return;
+
+    // `/silent` keeps forwarding messages so DSH keeps the context, but the
+    // bridge drops the reply. Reading is still on; only delivery is muted.
+    const silent = this.modes.isSilent(message.channelId);
 
     const botId = this.client.user?.id;
     const mentionedBot = botId
@@ -472,7 +645,9 @@ export class DiscordBridge {
         Date.now(),
         this.config.speechCooldownMs
       );
-    const deliveryNote = formatDeliveryStatus(this.deliveryStatus.get(message.channelId));
+    const deliveryNote = silent
+      ? SILENT_MODE_NOTE
+      : formatDeliveryStatus(this.deliveryStatus.get(message.channelId));
     this.deliveryStatus.delete(message.channelId);
     const incoming: IncomingDiscordMessage = {
       guildId,
@@ -484,15 +659,38 @@ export class DiscordBridge {
       authorName,
       createdAt: message.createdAt,
       text,
-      replyRequired: decision.replyRequired,
-      cooldownActive: coolingDown,
+      // A silent channel must not force an answer, even on an @mention.
+      replyRequired: silent ? false : decision.replyRequired,
+      cooldownActive: coolingDown || silent,
       ...(deliveryNote ? { deliveryNote } : {})
     };
 
     const reply = await this.handler.onMessage(incoming);
-    const outbound = outboundReply(reply, decision.replyRequired);
-    if (outbound === null) return;
-    const rendered = renderApplicationEmojis(outbound, this.applicationEmojis);
+    const deliver = shouldDeliverReply({
+      silent,
+      replyRequired: decision.replyRequired,
+      coolingDown
+    });
+    const outbound = deliver ? outboundReply(reply, decision.replyRequired) : null;
+    if (outbound === null) {
+      if (!deliver) {
+        if (typeof reply === 'string' && reply.trim() !== '') {
+          this.deliveryStatus.set(message.channelId, 'unsent');
+        }
+        this.logger.info(
+          silent
+            ? 'silent channel kept the reply out of Discord'
+            : 'suppressed optional reply by speech cooldown',
+          {
+            channelId: message.channelId,
+            messageId: message.id,
+            cooldownMs: this.config.speechCooldownMs
+          }
+        );
+      }
+      return;
+    }
+    const rendered = renderEmojiText(outbound, this.applicationEmojis, this.guildEmojis);
 
     if (decision.replyRequired && (typeof reply !== 'string' || reply.trim() === '')) {
       this.logger.warn('tagged message produced no reply; sending fallback', {
@@ -503,16 +701,6 @@ export class DiscordBridge {
 
     const channel = message.channel as GuildTextBasedChannel;
     if (!channel.isTextBased()) return;
-
-    if (coolingDown) {
-      this.deliveryStatus.set(message.channelId, 'unsent');
-      this.logger.info('suppressed optional reply by speech cooldown', {
-        channelId: message.channelId,
-        messageId: message.id,
-        cooldownMs: this.config.speechCooldownMs
-      });
-      return;
-    }
 
     try {
       await sendReply(this.asSendable(channel), rendered, {
@@ -527,6 +715,7 @@ export class DiscordBridge {
   }
 
   private async replyVideoQueueFull(message: Message): Promise<void> {
+    if (this.modes.isSilent(message.channelId)) return;
     const channel = message.channel as GuildTextBasedChannel;
     if (!channel.isTextBased()) return;
     try {
@@ -608,7 +797,20 @@ export class DiscordBridge {
       typeof reply === 'string' && reply.trim() !== ''
         ? reply.trim()
         : '影片分析完成，但這次沒有整理出內容。';
-    const rendered = renderApplicationEmojis(text, this.applicationEmojis);
+    const rendered = renderEmojiText(text, this.applicationEmojis, this.guildEmojis);
+
+    // The analysis still runs in silent channels (context is recorded), but
+    // nothing is posted until `/active`.
+    if (this.modes.isSilent(job.message.channelId)) {
+      if (typeof reply === 'string' && reply.trim() !== '') {
+        this.deliveryStatus.set(job.message.channelId, 'unsent');
+      }
+      this.logger.info('silent channel kept the video result out of Discord', {
+        messageId: job.id,
+        channelId: job.message.channelId
+      });
+      return;
+    }
 
     try {
       await sendReply(this.asSendable(channel), rendered, {

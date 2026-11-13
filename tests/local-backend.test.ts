@@ -381,3 +381,95 @@ describe('LocalSessionBackend', () => {
     });
   });
 });
+
+describe('LocalSessionBackend administrator controls', () => {
+  function makeAdminBackend(
+    directory: string,
+    controller: FakeController,
+    bus: EventBus,
+    onSessionRetired: (sessionId: string) => void,
+    replyTimeoutMs = 5_000
+  ): LocalSessionBackend {
+    return new LocalSessionBackend({
+      controller,
+      subscribeSessionEvents: bus.subscribe,
+      logger,
+      statePath: join(directory, 'sessions.json'),
+      agentsDir: join(directory, 'agents'),
+      workspacesDir: join(directory, 'workspaces'),
+      onSessionRetired,
+      replyTimeoutMs
+    });
+  }
+
+  it('resets the mapping and binding, then creates a new session on the next message', async () => {
+    await withTempDir(async (directory) => {
+      const bus = new EventBus();
+      const controller = new FakeController(bus);
+      const retired: string[] = [];
+      const backend = makeAdminBackend(directory, controller, bus, (sessionId) => {
+        retired.push(sessionId);
+      });
+      await backend.start();
+
+      await backend.onMessage(MESSAGE);
+      expect(backend.channelSnapshot(CHANNEL)).toMatchObject({
+        pending: false,
+        session: {
+          sessionId: 'session-1',
+          preset: 'discord-whale',
+          connected: true
+        }
+      });
+
+      expect(backend.resetChannel(CHANNEL)).toBe(true);
+      expect(retired).toEqual(['session-1']);
+      expect(backend.channelSnapshot(CHANNEL).session).toBeUndefined();
+      expect(
+        JSON.parse(readFileSync(join(directory, 'sessions.json'), 'utf8'))
+      ).toMatchObject({ sessions: {} });
+
+      // Nothing is bound any more, so a second reset is a no-op.
+      expect(backend.resetChannel(CHANNEL)).toBe(false);
+
+      await backend.onMessage({ ...MESSAGE, messageId: '777777777777777777' });
+      expect(controller.creates).toBe(2);
+      expect(backend.channelSnapshot(CHANNEL).session?.sessionId).toBe('session-2');
+      // The old session was retired exactly once.
+      expect(retired).toEqual(['session-1']);
+      await backend.stop();
+    });
+  });
+
+  it('reports an unknown channel as empty', async () => {
+    await withTempDir(async (directory) => {
+      const bus = new EventBus();
+      const controller = new FakeController(bus);
+      const backend = makeAdminBackend(directory, controller, bus, () => undefined);
+      await backend.start();
+
+      expect(backend.channelSnapshot('333333333333333333')).toEqual({ pending: false });
+      expect(backend.resetChannel('333333333333333333')).toBe(false);
+      await backend.stop();
+    });
+  });
+
+  it('keeps the most recent turn error for the status summary', async () => {
+    await withTempDir(async (directory) => {
+      const bus = new EventBus();
+      const controller = new FakeController(bus);
+      controller.emitReply = false;
+      const backend = makeAdminBackend(directory, controller, bus, () => undefined, 20);
+      await backend.start();
+
+      const reply = await backend.onMessage(MESSAGE);
+
+      expect(reply).toBeNull();
+      const snapshot = backend.channelSnapshot(CHANNEL);
+      expect(snapshot.lastError?.message).toContain('timed out');
+      expect(typeof snapshot.lastError?.at).toBe('string');
+      expect(snapshot.pending).toBe(false);
+      await backend.stop();
+    });
+  });
+});

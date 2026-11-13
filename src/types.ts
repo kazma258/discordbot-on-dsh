@@ -36,6 +36,45 @@ export interface MessageHandler {
   onMessage(message: IncomingDiscordMessage): Promise<string | null>;
 }
 
+/** Read-only description of the DSH session bound to one Discord channel. */
+export interface ChannelSessionInfo {
+  readonly sessionId: string;
+  readonly preset: string;
+  readonly cwd: string;
+  /** Epoch milliseconds of the last mapped session touch. */
+  readonly updatedAt: number;
+  /** True when a live session-event subscription exists for the channel. */
+  readonly connected: boolean;
+}
+
+export interface ChannelErrorInfo {
+  /** ISO timestamp of the failure. */
+  readonly at: string;
+  readonly message: string;
+}
+
+/** Snapshot for the administrator `/status` command; never mutates state. */
+export interface ChannelRuntimeSnapshot {
+  readonly session?: ChannelSessionInfo;
+  readonly lastError?: ChannelErrorInfo;
+  /** True while a DSH turn is waiting for this channel. */
+  readonly pending: boolean;
+}
+
+/**
+ * Administrator-only controls a backend exposes to the Discord bridge.
+ * Management commands run on the bridge side and never go through the model.
+ */
+export interface ChannelAdminBackend extends MessageHandler {
+  /**
+   * Drop the channel -> session mapping and retire the live connection.
+   * DSH session data is kept; the next message creates a fresh session.
+   * Returns true when the channel had anything to reset.
+   */
+  resetChannel(channelId: string): boolean;
+  channelSnapshot(channelId: string): ChannelRuntimeSnapshot;
+}
+
 export interface ModelSelection {
   readonly provider: string;
   readonly model: string;

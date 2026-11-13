@@ -115,6 +115,17 @@ set +a
 
 Discord 不支援 `/deeplook off` 這種 trailing text。`off` 是 `mode` 選項。
 
+### 管理命令
+
+以下指令由 bridge 直接執行，不經過模型；只有 `Administrator` 或設定的 `ownerUserId` 可以使用。
+
+| 指令 | 作用 |
+|---|---|
+| `/reset` | 重置此頻道的 DSH session 上下文；下一則訊息建立新 session（舊 session 資料仍保留在 DSH）。 |
+| `/status` | 顯示此頻道的讀取開關、回覆模式、session、preset、模型、冷卻與最近一次錯誤。 |
+| `/silent` | 開啟靜默：仍記錄上下文，但不送出任何回覆（含影片分析結果）。 |
+| `/active` | 關閉靜默，恢復正常回覆。 |
+
 ### 對話
 
 - 一般訊息以 `[可回覆]` 送進 DSH。模型可以回覆，也可以輸出 `[SILENT]`。
@@ -166,6 +177,10 @@ await client.application.emojis.fetch()
 - 模型不得自行產生 emoji ID。
 - 上傳新 emoji 後，重啟 DSH 或重新連線 bot，讓目錄重新抓取。
 - prompt 只列前 80 個名稱。bridge 仍保留完整 ID 目錄。
+
+### 伺服器 emoji
+
+bot 連線後會抓取各公會的自訂 emoji，寫進同一份 emoji 目錄的 `[可用伺服器表情]` 區塊；模型可以用 `:name:` 引用，同名時 application emoji 優先。Discord 不允許 bot 主動發送 sticker（貼圖），所以只支援 emoji。
 
 ### 工具
 

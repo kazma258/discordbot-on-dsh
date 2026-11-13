@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { classifyMessage } from '../src/policy.js';
+import { classifyMessage, shouldDeliverReply } from '../src/policy.js';
 
 const GUILD = '111111111111111111';
 const CHANNEL = '222222222222222222';
@@ -55,5 +55,34 @@ describe('classifyMessage', () => {
       action: 'ignore',
       replyRequired: false
     });
+  });
+});
+
+describe('shouldDeliverReply', () => {
+  it('delivers an optional reply outside the cooldown', () => {
+    expect(
+      shouldDeliverReply({ silent: false, replyRequired: false, coolingDown: false })
+    ).toBe(true);
+  });
+
+  it('suppresses an optional reply during the cooldown', () => {
+    expect(
+      shouldDeliverReply({ silent: false, replyRequired: false, coolingDown: true })
+    ).toBe(false);
+  });
+
+  it('lets a required reply bypass the cooldown', () => {
+    expect(
+      shouldDeliverReply({ silent: false, replyRequired: true, coolingDown: true })
+    ).toBe(true);
+  });
+
+  it('never delivers while the channel is silent', () => {
+    expect(
+      shouldDeliverReply({ silent: true, replyRequired: false, coolingDown: false })
+    ).toBe(false);
+    expect(
+      shouldDeliverReply({ silent: true, replyRequired: true, coolingDown: false })
+    ).toBe(false);
   });
 });

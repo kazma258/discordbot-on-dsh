@@ -12,6 +12,7 @@ import { DiscordBridge } from './bot.js';
 import type { DiscordPluginConfig, DiscordPluginSettings } from './config.js';
 import { SessionEventBus } from './events.js';
 import { createLogger, isLogLevel, type Logger } from './logger.js';
+import { ChannelModeStore } from './mode.js';
 import { VideoAnalyzer, resolveVideoPackage } from './video/analyzer.js';
 import { writeYtDlpCookies } from './video/cookies.js';
 import { installYtDlp, installYtDlpWrapper } from './video/ytdlp.js';
@@ -176,6 +177,7 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
   const rawModel = readVolatile<unknown>(raw.model, '');
   const rawEffort = readVolatile<unknown>(raw.reasoningEffort, '');
   const rawVideoPackage = readVolatile<unknown>(raw.videoPackage, '');
+  const rawOwnerUserId = readVolatile<unknown>(raw.ownerUserId, '');
 
   return {
     videoPackage: typeof rawVideoPackage === 'string' ? rawVideoPackage.trim() : '',
@@ -185,7 +187,9 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
     reasoningEffort: typeof rawEffort === 'string' ? rawEffort.trim() : '',
     replyTimeoutMs,
     speechCooldownMs,
-    logLevel
+    logLevel,
+    ownerUserId:
+      typeof rawOwnerUserId === 'string' ? rawOwnerUserId.trim() : ''
   };
 }
 
@@ -546,6 +550,8 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
       await backend.start();
       const access = new ChannelAccessStore(join(baseDir, 'access.json'), logger);
       access.load();
+      const modes = new ChannelModeStore(join(baseDir, 'silent.json'), logger);
+      modes.load();
       writeStatus('backend-started', {
         tokenConfigured: true,
         enabledChannels: [...access.enabledChannels()].length
@@ -561,6 +567,7 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
         presetId: settings.preset,
         replyTimeoutMs: settings.replyTimeoutMs,
         speechCooldownMs: settings.speechCooldownMs,
+        ...(settings.ownerUserId === '' ? {} : { ownerUserId: settings.ownerUserId }),
         modelSelection,
         commandStatusPath: join(baseDir, 'commands.json'),
         emojiIndexPath: join(baseDir, 'emoji-index.txt'),
@@ -579,7 +586,7 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
           maxQueue: envPositiveInt('DSH_DISCORD_VIDEO_QUEUE', 8, 1, 32)
         } })
       };
-      bridge = new DiscordBridge(config, backend, access, logger);
+      bridge = new DiscordBridge(config, backend, access, modes, logger);
       await bridge.start();
       writeStatus('started', {
         tokenConfigured: true,

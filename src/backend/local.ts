@@ -8,8 +8,10 @@ import { KeyedQueue } from '../queue.js';
 import { loadSessionState, saveSessionState, type SessionRecord } from '../state.js';
 import { formatSessionTitle } from '../title.js';
 import type {
+  ChannelAdminBackend,
+  ChannelErrorInfo,
+  ChannelRuntimeSnapshot,
   IncomingDiscordMessage,
-  MessageHandler,
   ModelSelection,
   PromptContentPart,
   SessionControllerLike,
@@ -80,7 +82,7 @@ function isSessionNotFound(error: unknown): boolean {
  * It creates one `discord-whale` session per channel and prompts it through
  * the host `sessionController`; no DSH cookie or Web API is involved.
  */
-export class LocalSessionBackend implements MessageHandler {
+export class LocalSessionBackend implements ChannelAdminBackend {
   private readonly controller: SessionControllerLike;
   private readonly subscribeSessionEvents: SessionEventSubscriber;
   private readonly logger: Logger;
@@ -97,6 +99,7 @@ export class LocalSessionBackend implements MessageHandler {
   private readonly queue = new KeyedQueue();
   private readonly connections = new Map<string, Connection>();
   private readonly pending = new Map<string, PendingTurn>();
+  private readonly lastErrors = new Map<string, ChannelErrorInfo>();
   private records = new Map<string, SessionRecord>();
 
   constructor(options: LocalBackendOptions) {
@@ -147,6 +150,51 @@ export class LocalSessionBackend implements MessageHandler {
     } catch {
       // Diagnostics must never affect message handling.
     }
+  }
+
+  /** Remember the most recent failed turn for the `/status` command. */
+  private recordError(channelId: string, error: unknown): void {
+    this.lastErrors.set(channelId, {
+      at: new Date().toISOString(),
+      message: errorText(error)
+    });
+  }
+
+  /**
+   * `/reset`: forget the channel -> session mapping and retire the live
+   * connection (which also unbinds the container). DSH session data stays on
+   * disk; the next message creates a fresh session in the same workspace.
+   */
+  resetChannel(channelId: string): boolean {
+    const known =
+      this.connections.has(channelId) ||
+      this.records.has(channelId) ||
+      this.pending.has(channelId);
+    this.retire(channelId);
+    this.logger.info('channel session reset', { channelId, known });
+    return known;
+  }
+
+  /** Read-only state for `/status`; never creates or touches a session. */
+  channelSnapshot(channelId: string): ChannelRuntimeSnapshot {
+    const record = this.records.get(channelId);
+    const connection = this.connections.get(channelId);
+    const lastError = this.lastErrors.get(channelId);
+    return {
+      ...(record === undefined
+        ? {}
+        : {
+            session: {
+              sessionId: record.sessionId,
+              preset: record.preset,
+              cwd: record.cwd,
+              updatedAt: record.updatedAt,
+              connected: connection !== undefined
+            }
+          }),
+      ...(lastError === undefined ? {} : { lastError }),
+      pending: this.pending.has(channelId)
+    };
   }
 
   async stop(): Promise<void> {
@@ -220,6 +268,7 @@ export class LocalSessionBackend implements MessageHandler {
             error: errorText(retryError),
             stack: retryError instanceof Error ? retryError.stack : undefined
           });
+          this.recordError(message.channelId, retryError);
           this.logger.error('DSH turn failed after session recreation', {
             channelId: message.channelId,
             messageId: message.messageId,
@@ -235,6 +284,7 @@ export class LocalSessionBackend implements MessageHandler {
         error: errorText(error),
         stack: error instanceof Error ? error.stack : undefined
       });
+      this.recordError(message.channelId, error);
       this.logger.error('DSH turn failed', {
         channelId: message.channelId,
         messageId: message.messageId,

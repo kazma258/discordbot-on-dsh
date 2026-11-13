@@ -23,8 +23,17 @@ describe('normalizeSettings', () => {
       replyTimeoutMs: 45_000,
       speechCooldownMs: 30_000,
       logLevel: 'debug',
-      videoPackage: 'guimatheus92/mcp-video-analyzer'
+      videoPackage: 'guimatheus92/mcp-video-analyzer',
+      ownerUserId: ''
     });
+  });
+
+  it('trims the configured owner user id', () => {
+    expect(normalizeSettings({ ownerUserId: ' 123456789012345678 ' }).ownerUserId).toBe(
+      '123456789012345678'
+    );
+    expect(normalizeSettings({ ownerUserId: 42 }).ownerUserId).toBe('');
+    expect(normalizeSettings({}).ownerUserId).toBe('');
   });
 
   it('defaults the speech cooldown to 30000ms and rejects invalid values', () => {

@@ -23,6 +23,8 @@ export interface DiscordPluginConfig {
   readonly presetId: string;
   readonly replyTimeoutMs: number;
   readonly speechCooldownMs: number;
+  /** Discord user id allowed to run management commands without Administrator. */
+  readonly ownerUserId?: string;
   readonly modelSelection?: ModelSelection;
   readonly commandStatusPath?: string;
   /** Rendered application-emoji catalog for the preset's prompt variable. */
@@ -39,6 +41,8 @@ export interface DiscordPluginSettings {
   readonly replyTimeoutMs: number;
   readonly speechCooldownMs: number;
   readonly logLevel: LogLevel;
+  /** DSH profile `ownerUserId`: may run management commands without Administrator. */
+  readonly ownerUserId: string;
   /** Settings-card value: npm package or `owner/repo`; '' disables video. */
   readonly videoPackage: string;
 }

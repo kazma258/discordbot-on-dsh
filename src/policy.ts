@@ -32,3 +32,22 @@ export function classifyMessage(scope: MessageScope): MessageDecision {
     replyRequired: scope.mentionedBot || scope.repliedToBot
   };
 }
+
+export interface DeliveryScope {
+  /** `/silent` is on for this channel. */
+  readonly silent: boolean;
+  readonly replyRequired: boolean;
+  readonly coolingDown: boolean;
+}
+
+/**
+ * Decide whether the model's answer may reach Discord.
+ *
+ * A silent channel only records context, so nothing is posted even for a
+ * mention. Outside silent mode the speech cooldown suppresses optional
+ * replies only; required replies always bypass it.
+ */
+export function shouldDeliverReply(scope: DeliveryScope): boolean {
+  if (scope.silent) return false;
+  return scope.replyRequired || !scope.coolingDown;
+}
