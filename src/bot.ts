@@ -33,6 +33,7 @@ import type { Logger } from './logger.js';
 import type { ChannelModeStore } from './mode.js';
 import {
   formatDiscordMessage,
+  speakerName,
   type MessageMedia,
   type ReplyTarget
 } from './normalize.js';
@@ -375,7 +376,7 @@ export class DiscordBridge {
         : { authorName: displayName(repliedUser), authorId: repliedUser.id };
     const mentions = new Map<string, string>();
     for (const user of message.mentions.users.values()) {
-      mentions.set(user.id, displayName(user));
+      mentions.set(user.id, this.promptName(user));
     }
     const authorName = message.member?.displayName ?? displayName(message.author);
     const text = formatDiscordMessage({
@@ -622,6 +623,11 @@ export class DiscordBridge {
     return 'name' in channel && typeof channel.name === 'string' ? channel.name : fallback;
   }
 
+  /** The bot's own mention reads as 「你」 so the name never triggers the persona. */
+  private promptName(user: Pick<User, 'id' | 'globalName' | 'username'>): string {
+    return speakerName(user, this.client.user?.id);
+  }
+
   private async isReplyToBot(message: Message): Promise<boolean> {
     if (!message.reference) return false;
     const botId = this.client.user?.id;
@@ -648,13 +654,13 @@ export class DiscordBridge {
 
     const repliedUser = message.mentions.repliedUser;
     if (repliedUser) {
-      return { authorName: displayName(repliedUser), authorId: repliedUser.id };
+      return { authorName: this.promptName(repliedUser), authorId: repliedUser.id };
     }
 
     try {
       const referenced = await message.fetchReference();
       return {
-        authorName: displayName(referenced.author),
+        authorName: this.promptName(referenced.author),
         authorId: referenced.author.id
       };
     } catch {
@@ -720,7 +726,7 @@ export class DiscordBridge {
     const replyTo = await this.resolveReplyTarget(message);
     const mentions = new Map<string, string>();
     for (const user of message.mentions.users.values()) {
-      mentions.set(user.id, displayName(user));
+      mentions.set(user.id, this.promptName(user));
     }
 
     const authorName = message.member?.displayName ?? displayName(message.author);

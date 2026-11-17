@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatDiscordMessage, type NormalizableMessage } from '../src/normalize.js';
+import {
+  formatDiscordMessage,
+  speakerName,
+  type NormalizableMessage
+} from '../src/normalize.js';
 
 const AUTHOR_ID = '111111111111111111';
 const MESSAGE_ID = '222222222222222222';
@@ -128,5 +132,20 @@ describe('formatDiscordMessage', () => {
 
   it('rejects an invalid timestamp', () => {
     expect(() => format({ createdAt: Number.NaN })).toThrow('createdAt is not a valid date');
+  });
+});
+
+describe('speakerName', () => {
+  it('reads the bot itself as you', () => {
+    expect(
+      speakerName({ id: '999', globalName: '大肥魚', username: 'whale' }, '999')
+    ).toBe('你');
+  });
+
+  it('keeps other users as their display name', () => {
+    expect(
+      speakerName({ id: '999', globalName: '大肥魚', username: 'whale' }, '111')
+    ).toBe('大肥魚');
+    expect(speakerName({ id: '999', username: 'whale' })).toBe('whale');
   });
 });

@@ -1,3 +1,12 @@
+/** Resolve a Discord user to the name shown in the prompt. */
+export function speakerName(
+  user: { readonly id: string; readonly globalName?: string | null; readonly username: string },
+  selfId?: string
+): string {
+  if (selfId !== undefined && user.id === selfId) return '你';
+  return user.globalName ?? user.username;
+}
+
 export interface ReplyTarget {
   readonly authorName: string;
   readonly authorId: string;
