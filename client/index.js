@@ -464,12 +464,14 @@ window.__ModuleLoader__.load({
             throw new Error((body && body.error) || ('HTTP ' + response.status));
           }
           setVideoCheck({ status: body.ok ? 'ok' : 'failed', url: videoCheck.url, result: body });
+          return body;
         } catch (error) {
           setVideoCheck({
             status: 'failed',
             url: videoCheck.url,
             result: { steps: [{ name: '驗證', ok: false, detail: error instanceof Error ? error.message : String(error) }] }
           });
+          return null;
         }
       }
 
@@ -727,6 +729,29 @@ window.__ModuleLoader__.load({
         refreshHealth(false);
       }, [refreshHealth]);
 
+      async function runFullCheck() {
+        await refreshHealth(true);
+        if (draft.videoPackage.trim() === '') {
+          setVideoCheck(function (previous) {
+            return { status: 'idle', url: previous.url };
+          });
+          return;
+        }
+        await runVideoCheck();
+      }
+
+      var displayChecks = health.checks.map(function (check) {
+        if (check.id === 'video' && videoCheck.status === 'failed') {
+          return {
+            id: check.id,
+            label: check.label,
+            state: 'warn',
+            detail: '分析流程驗證失敗，詳見步驟'
+          };
+        }
+        return check;
+      });
+
       function healthColor(state) {
         return state === 'ok' ? '#2f9e67' : state === 'warn' ? '#d9a400' : '#e5484d';
       }
@@ -799,16 +824,16 @@ window.__ModuleLoader__.load({
         h('section', { style: cardStyle },
           h('h3', { style: sectionTitleStyle }, '系統狀態'),
           h('p', { style: hintStyle },
-            '面板只做顯示與重查；修復動作留在各自的設定卡。',
-            h(Hint, { text: '「全部重新檢查」會實際探測容器引擎與 yt-dlp；平常只讀 5 秒快取。' })
+            '按一次就依序檢查三項，並跑一次 yt-dlp → 分析流程。',
+            h(Hint, { text: '分析流程會真的抓一支影片跑 mcp-video-analyzer；首次下載套件約 1–3 分鐘。只看狀態可按重新整理。' })
           ),
           health.status === 'error'
             ? h('p', { style: Object.assign({}, statusStyle, { color: '#e5484d' }) },
                 '讀取失敗：' + health.error)
-            : health.checks.length === 0
+            : displayChecks.length === 0
               ? h('p', { style: statusStyle }, '檢查中…')
               : h('div', { style: { display: 'grid', gap: '6px' } },
-                  health.checks.map(function (check) {
+                  displayChecks.map(function (check) {
                     return h('p', {
                       key: check.id,
                       style: Object.assign({}, statusStyle, {
@@ -827,11 +852,21 @@ window.__ModuleLoader__.load({
           h('div', { style: rowStyle },
             h('button', {
               type: 'button',
-              disabled: health.status === 'loading',
-              onClick: function () { refreshHealth(true); },
+              disabled: health.status === 'loading' || videoCheck.status === 'running',
+              onClick: function () { void runFullCheck(); },
               style: secondaryButtonStyle
-            }, health.status === 'loading' ? '檢查中…' : '全部重新檢查')
-          )
+            }, health.status === 'loading' || videoCheck.status === 'running'
+              ? '檢查中…（首次約 1–3 分鐘）'
+              : '全部重新檢查（含分析流程）')
+          ),
+          videoCheck.result
+            ? h('ul', { style: Object.assign({}, statusStyle, { paddingLeft: '18px' }) },
+                videoCheck.result.steps.map(function (step, index) {
+                  return h('li', { key: index, style: { color: step.ok ? '#2f9e67' : '#e5484d' } },
+                    (step.ok ? '✓ ' : '✗ ') + step.name + '：' + step.detail);
+                })
+              )
+            : null
         ),
         h('section', { style: cardStyle },
           h('h3', { style: sectionTitleStyle }, 'Discord 連線'),
@@ -1066,27 +1101,12 @@ window.__ModuleLoader__.load({
               disabled: ytDlp.status === 'running',
               onClick: installYtDlp,
               style: ytDlp.status === 'ok' ? successButtonStyle : secondaryButtonStyle
-            }, ytDlp.status === 'running' ? '安裝中…' : ytDlp.status === 'ok' ? 'yt-dlp 已安裝 ✓' : '安裝／更新 yt-dlp'),
-            h('button', {
-              type: 'button',
-              disabled: videoCheck.status === 'running' || draft.videoPackage.trim() === '',
-              onClick: runVideoCheck,
-              style: videoCheck.status === 'ok' ? successButtonStyle : secondaryButtonStyle
-            }, videoCheck.status === 'running'
-              ? '驗證中…（首次需下載套件，約 1–3 分鐘）'
-              : videoCheck.status === 'ok' ? '驗證通過 ✓' : '驗證 yt-dlp → 分析流程')
+            }, ytDlp.status === 'running' ? '安裝中…' : ytDlp.status === 'ok' ? 'yt-dlp 已安裝 ✓' : '安裝／更新 yt-dlp')
           ),
           ytDlp.text
             ? h('p', { style: Object.assign({}, statusStyle, { color: ytDlp.status === 'failed' ? '#e5484d' : ytDlp.status === 'ok' ? '#2f9e67' : undefined }) }, ytDlp.text)
             : null,
-          videoCheck.result
-            ? h('ul', { style: Object.assign({}, statusStyle, { paddingLeft: '18px' }) },
-                videoCheck.result.steps.map(function (step, index) {
-                  return h('li', { key: index, style: { color: step.ok ? '#2f9e67' : '#e5484d' } },
-                    (step.ok ? '✓ ' : '✗ ') + step.name + '：' + step.detail);
-                })
-              )
-            : null
+          h('p', { style: statusStyle }, 'yt-dlp → 分析流程的驗證已移到上方「系統狀態」。')
         ),
         h('section', { style: cardStyle },
           h('h3', { style: sectionTitleStyle }, '圖片分析'),
