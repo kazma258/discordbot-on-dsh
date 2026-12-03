@@ -17,6 +17,9 @@ import { VideoAnalyzer, resolveVideoPackage } from './video/analyzer.js';
 import { writeYtDlpCookies } from './video/cookies.js';
 import { installYtDlp, installYtDlpWrapper } from './video/ytdlp.js';
 import { ContainerToolService, containerImageTag } from './container/service.js';
+import { ImageJobManager } from './image/jobs.js';
+import { VisionAnalyzer } from './image/vision-analyzer.js';
+import { createHealthCollector } from './health.js';
 import type { SessionControllerLike, SessionEventLike } from './types.js';
 
 interface PluginLogger {
@@ -48,6 +51,7 @@ interface PluginContext {
       handler: (
         req: {
           method?: string;
+          url?: string;
           headers: Record<string, string | string[] | undefined>;
         } & AsyncIterable<Buffer>,
         res: {
@@ -97,7 +101,9 @@ export const Config = z.object({
   videoPackage: z.string().default('').volatile(),
   wakeQuietMs: z.number().default(15_000).volatile(),
   wakeMaxDelayMs: z.number().default(90_000).volatile(),
-  backfillLimit: z.number().default(300).volatile()
+  backfillLimit: z.number().default(300).volatile(),
+  visionProvider: z.string().default('').volatile(),
+  visionModel: z.string().default('').volatile()
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -120,6 +126,16 @@ function sameOriginJsonPost(req: {
     contentType.startsWith('application/json') &&
     (typeof origin !== 'string' || URL.parse(origin)?.host === req.headers.host)
   );
+}
+
+/** A GET probe runs docker/yt-dlp; refuse cross-site callers like the POST routes. */
+function sameOriginGet(req: {
+  method?: string;
+  headers: Record<string, string | string[] | undefined>;
+}): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const origin = req.headers.origin;
+  return typeof origin !== 'string' || URL.parse(origin)?.host === req.headers.host;
 }
 
 function envPositiveInt(name: string, fallback: number, min: number, max: number): number {
@@ -197,6 +213,8 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
     rawWakeMaxDelayMs <= 300_000
       ? rawWakeMaxDelayMs
       : 90_000;
+  const rawVisionProvider = readVolatile<unknown>(raw.visionProvider, '');
+  const rawVisionModel = readVolatile<unknown>(raw.visionModel, '');
   const rawBackfillLimit = readVolatile<unknown>(raw.backfillLimit, 300);
   const backfillLimit =
     typeof rawBackfillLimit === 'number' &&
@@ -219,7 +237,9 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
       typeof rawOwnerUserId === 'string' ? rawOwnerUserId.trim() : '',
     wakeQuietMs,
     wakeMaxDelayMs,
-    backfillLimit
+    backfillLimit,
+    visionProvider: typeof rawVisionProvider === 'string' ? rawVisionProvider.trim() : '',
+    visionModel: typeof rawVisionModel === 'string' ? rawVisionModel.trim() : ''
   };
 }
 
@@ -494,12 +514,119 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
     'discord-bot: cookies route'
   );
 
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: '/discord-bot/container',
+        handler: (req, res) => {
+          const send = (status: number, body: unknown): void => {
+            res.statusCode = status;
+            res.setHeader('content-type', 'application/json; charset=utf-8');
+            res.end(JSON.stringify(body));
+          };
+          if (req.method !== 'GET' && req.method !== 'HEAD') {
+            send(405, { ok: false, error: 'method-not-allowed' });
+            return;
+          }
+          const status = containerServiceRef?.status();
+          if (status === undefined) {
+            send(200, { ok: false, error: 'container-service-not-ready' });
+            return;
+          }
+          send(200, { ok: true, status });
+        }
+      }),
+    'discord-bot: container status route'
+  );
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: '/discord-bot/container/refresh',
+        handler: async (req, res) => {
+          const send = (status: number, body: unknown): void => {
+            res.statusCode = status;
+            res.setHeader('content-type', 'application/json; charset=utf-8');
+            res.end(JSON.stringify(body));
+          };
+          if (!sameOriginJsonPost(req)) {
+            send(403, { ok: false, error: 'forbidden' });
+            return;
+          }
+          const service = containerServiceRef;
+          if (service === undefined) {
+            send(200, { ok: false, error: 'container-service-not-ready' });
+            return;
+          }
+          const available = await service.refresh();
+          send(200, { ok: true, available, status: service.status() });
+        }
+      }),
+    'discord-bot: container refresh route'
+  );
+
+  const health = createHealthCollector({
+    getSettings: () => normalizeSettings(rawConfig),
+    baseDir,
+    logger,
+    getContainerStatus: () => containerServiceRef?.status(),
+    reprobeContainer: async () => (await containerServiceRef?.reprobe()) === true,
+    getCatalog: async () => {
+      if (!ctx.sessionController.modelCatalog) {
+        throw new Error('model-catalog-unavailable');
+      }
+      return ctx.sessionController.modelCatalog();
+    }
+  });
+
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: '/discord-bot/health',
+        handler: async (req, res) => {
+          const send = (status: number, body: unknown): void => {
+            res.statusCode = status;
+            res.setHeader('content-type', 'application/json; charset=utf-8');
+            res.end(JSON.stringify(body));
+          };
+          if (req.method !== 'GET' && req.method !== 'HEAD') {
+            send(405, { ok: false, error: 'method-not-allowed' });
+            return;
+          }
+          const query = new URL(req.url ?? '', 'http://localhost');
+          const raw = query.searchParams.get('probe');
+          const probe = raw === null || raw === '0' ? false : raw === '1' ? true : null;
+          if (probe === null) {
+            send(400, { ok: false, error: 'probe 只接受 0 或 1' });
+            return;
+          }
+          if (probe && !sameOriginGet(req)) {
+            send(403, { ok: false, error: 'forbidden' });
+            return;
+          }
+          try {
+            send(200, await health.collect({ probe }));
+          } catch (error) {
+            logger.warn('health check failed', { error });
+            send(500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      }),
+    'discord-bot: health route'
+  );
+
   ctx.on('session/event', (session, event) => {
     bus.dispatch(session.id, event);
   });
 
   let bridge: DiscordBridge | undefined;
   let backend: LocalSessionBackend | undefined;
+  let containerServiceRef: ContainerToolService | undefined;
+  let imageJobs: ImageJobManager | undefined;
+  let visionAnalyzer: VisionAnalyzer | undefined;
   let disposed = false;
 
   const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -516,6 +643,7 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
       quotaBytes: 256 * 1024 * 1024,
       logger
     });
+    containerServiceRef = containerService;
     ctx.provide('discordBotContainers', containerService);
     const writeContainerStatus = (): void => {
       try {
@@ -592,6 +720,29 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
         return;
       }
 
+      const vision =
+        settings.visionProvider !== '' && settings.visionModel !== ''
+          ? { provider: settings.visionProvider, model: settings.visionModel }
+          : undefined;
+      if (vision !== undefined) {
+        visionAnalyzer = new VisionAnalyzer({
+          controller: ctx.sessionController,
+          subscribeSessionEvents: bus.subscribe,
+          presetId: settings.preset,
+          provider: vision.provider,
+          model: vision.model,
+          cwd: join(baseDir, 'vision-workspace'),
+          logger
+        });
+        imageJobs = new ImageJobManager({
+          analyzer: visionAnalyzer,
+          logger,
+          onComplete: async (job, result) => {
+            await bridge?.deliverImageResult(job, result);
+          }
+        });
+      }
+
       const config: DiscordPluginConfig = {
         discordToken: token,
         presetId: settings.preset,
@@ -607,6 +758,7 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
           maxDelayMs: settings.wakeMaxDelayMs
         },
         backfillLimit: settings.backfillLimit,
+        ...(vision === undefined ? {} : { vision }),
         ...(videoPackageSpec === null ? {} : { videoJobs: {
           packageSpec: videoPackageSpec,
           cacheDir: join(baseDir, 'video-cache'),
@@ -622,7 +774,7 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
           maxQueue: envPositiveInt('DSH_DISCORD_VIDEO_QUEUE', 8, 1, 32)
         } })
       };
-      bridge = new DiscordBridge(config, backend, access, modes, logger);
+      bridge = new DiscordBridge(config, backend, access, modes, logger, imageJobs);
       await bridge.start();
       writeStatus('started', {
         tokenConfigured: true,
@@ -655,6 +807,13 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
       } catch (error) {
         logger.error('failed to stop local session backend', { error });
       }
+      imageJobs?.dispose();
+      try {
+        await visionAnalyzer?.dispose();
+      } catch (error) {
+        logger.warn('failed to dispose the vision analyzer', { error });
+      }
+      containerServiceRef = undefined;
       try {
         await containerService.dispose();
       } catch (error) {

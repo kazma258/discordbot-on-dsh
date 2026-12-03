@@ -218,6 +218,16 @@ web_search
 ~/.dsh/discord-bot/workspaces/<channelId>
 ```
 
+### 圖片（可選，背景分析）
+
+在 **Settings → Discord Bot → 圖片分析** 填入 Vision Provider 與 Vision Model 後開啟；兩欄都留空就是關閉。
+
+- 支援圖片附件與直鏈圖片／GIF 連結（`.png/.jpg/.jpeg/.webp/.gif`）；tenor、giphy 之類的頁面網址不解析。
+- 每則最多處理 2 張、單張上限 8MB；GIF 有 ffmpeg 時只取第一幀。
+- 分析在背景進行，完成後以 `[圖片分析完成]` 送進該頻道 session，並用回應訊息回覆原訊息。
+- 主聊天模型不會被換成 vision 模型；只有分析那一步用你指定的多模態模型。
+- DSH 的模型目錄不標示多模態能力，請自行確認該模型支援圖片輸入。
+
 ### 影片（可選，背景分析）
 
 預設關閉。在 **Settings → Discord Bot → 影片分析** 填入分析套件後開啟，例如 `guimatheus92/mcp-video-analyzer`（也接受 npm 名稱 `mcp-video-analyzer@0.11.0`）。

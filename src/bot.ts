@@ -29,6 +29,8 @@ import {
 } from './commands.js';
 import type { DiscordPluginConfig } from './config.js';
 import { backfillGuild, type BackfillChannelLike } from './backfill.js';
+import { ImageJobManager, type ImageAnalysisResult, type ImageJob } from './image/jobs.js';
+import { extractImageUrls } from './image/links.js';
 import type { Logger } from './logger.js';
 import type { ChannelModeStore } from './mode.js';
 import {
@@ -149,7 +151,8 @@ export class DiscordBridge {
     private readonly handler: GuildAdminBackend,
     private readonly access: ChannelAccessStore,
     private readonly modes: ChannelModeStore,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly imageJobs?: ImageJobManager
   ) {
     const video = config.videoJobs;
     if (video !== undefined) {
@@ -776,6 +779,41 @@ export class DiscordBridge {
       return;
     }
 
+    if (this.imageJobs !== undefined) {
+      const imageUrls = this.collectImageUrls(message);
+      if (imageUrls.length > 0) {
+        const outcome = this.imageJobs.enqueue({
+          id: message.id,
+          message,
+          urls: imageUrls,
+          originalText: message.content,
+          authorName,
+          guildName,
+          channelName,
+          createdAt: message.createdAt
+        });
+        if (outcome === 'queued') {
+          this.logger.info('image message moved to background analysis', {
+            channelId: message.channelId,
+            messageId: message.id,
+            images: imageUrls.length
+          });
+          void message.react('👀').catch((error: unknown) => {
+            this.logger.debug('could not add image reaction', { messageId: message.id, error });
+          });
+        } else if (outcome === 'full') {
+          await this.replyImageQueueFull(message);
+        }
+        return;
+      }
+    }
+
+    let wakeText = text;
+    if (this.imageJobs === undefined && this.collectImageUrls(message).length > 0) {
+      wakeText +=
+        '\n[圖片未分析] 這則訊息含圖片，但圖片分析未啟用（Vision Provider／Model 未設定）；你看不到圖片內容，不要假裝看過。';
+    }
+
     const event: WakeEvent = {
       guildId,
       channelId: message.channelId,
@@ -784,7 +822,7 @@ export class DiscordBridge {
       authorId: message.author.id,
       authorName,
       createdAt: message.createdAt.toISOString(),
-      text,
+      text: wakeText,
       // A silent channel must not force an answer, even on an @mention.
       replyRequired: silent ? false : decision.replyRequired
     };
@@ -967,6 +1005,112 @@ export class DiscordBridge {
     }
     this.lastSpokenAt.set(channelId, Date.now());
     this.deliveryStatus.set(channelId, 'sent');
+  }
+
+  /** Attachment images plus direct image links, capped at two. */
+  private collectImageUrls(message: Message): string[] {
+    const urls: string[] = [];
+    for (const attachment of message.attachments.values()) {
+      if (urls.length >= 2) break;
+      if (!(attachment.contentType?.startsWith('image/') ?? false)) continue;
+      if (!urls.includes(attachment.url)) urls.push(attachment.url);
+    }
+    for (const url of extractImageUrls(message.content, 2)) {
+      if (urls.length >= 2) break;
+      if (!urls.includes(url)) urls.push(url);
+    }
+    return urls.slice(0, 2);
+  }
+
+  private async replyImageQueueFull(message: Message): Promise<void> {
+    if (this.modes.isSilent(message.channelId)) return;
+    const channel = message.channel as GuildTextBasedChannel;
+    if (!channel.isTextBased()) return;
+    try {
+      await sendReply(this.asSendable(channel), '圖片分析排隊已滿，請稍後再貼一次。', {
+        logger: this.logger
+      });
+    } catch (error) {
+      this.logger.warn('failed to reply to a full image queue', { messageId: message.id, error });
+    }
+  }
+
+  /** Background vision result -> guild session -> reply on the original message. */
+  async deliverImageResult(job: ImageJob, result: ImageAnalysisResult): Promise<void> {
+    if (!this.access.isEnabled(job.message.channelId)) return;
+    const channel = job.message.channel as GuildTextBasedChannel;
+    if (!channel.isTextBased()) return;
+
+    const original = job.originalText.replace(/https?:\/\/\S+/gi, '[圖片連結]').trim();
+    const body = result.ok ? result.text : `[圖片分析失敗] ${result.error ?? '未知錯誤'}`;
+    const prompt = [
+      '[圖片分析完成] 使用者剛剛貼的圖片已在背景分析完成。',
+      `原始訊息：${original === '' ? '(只有圖片)' : original}`,
+      body,
+      result.ok
+        ? '請用你的角色回覆這位使用者；不要提到背景工作、工具或分析流程。'
+        : '請用一句話把失敗原因告訴使用者；不要假裝看過圖片，也不要編造內容。'
+    ].join('\n');
+
+    const incoming: IncomingDiscordMessage = {
+      guildId: job.message.guildId ?? '',
+      guildName: job.guildName,
+      channelId: job.message.channelId,
+      channelName: job.channelName,
+      messageId: `${job.id}:image`,
+      authorId: job.message.author.id,
+      authorName: job.authorName,
+      createdAt: job.createdAt,
+      text: prompt,
+      replyRequired: true,
+      cooldownActive: false
+    };
+
+    let reply: string | null = null;
+    try {
+      reply = await this.handler.onMessage(incoming);
+    } catch (error) {
+      this.logger.warn('image completion prompt failed', { messageId: job.id, error });
+    }
+
+    const text =
+      typeof reply === 'string' && reply.trim() !== ''
+        ? reply.trim()
+        : result.ok
+          ? '圖片分析完成，但這次沒有整理出內容。'
+          : `圖片分析失敗：${result.error ?? '未知錯誤'}`;
+    const rendered = renderEmojiText(text, this.applicationEmojis, this.guildEmojis);
+
+    if (this.modes.isSilent(job.message.channelId)) {
+      if (typeof reply === 'string' && reply.trim() !== '') {
+        this.deliveryStatus.set(job.message.channelId, 'unsent');
+      }
+      this.logger.info('silent channel kept the image result out of Discord', {
+        messageId: job.id
+      });
+      return;
+    }
+
+    try {
+      await sendReply(this.asSendable(channel), rendered, {
+        logger: this.logger,
+        replyToMessageId: job.message.id
+      });
+      this.lastSpokenAt.set(job.message.channelId, Date.now());
+      this.deliveryStatus.set(job.message.channelId, 'sent');
+      this.logger.info('image result delivered', {
+        messageId: job.id,
+        channelId: job.message.channelId,
+        chars: rendered.length
+      });
+    } catch (error) {
+      this.deliveryStatus.set(job.message.channelId, 'failed');
+      this.logger.error('failed to deliver image result', {
+        messageId: job.id,
+        channelId: job.message.channelId,
+        error
+      });
+    }
   }
 
   private async replyVideoQueueFull(message: Message): Promise<void> {

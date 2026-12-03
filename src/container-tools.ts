@@ -36,6 +36,7 @@ interface ContainerToolsContext {
   readonly tools: ToolRegistry;
   readonly discordBotContainers: ContainerToolService;
   readonly logger: ToolLogger;
+  effect?(execute: () => () => void, label?: string): void;
 }
 
 export const name = 'discord-container-tools';
@@ -332,32 +333,37 @@ function grepTool(service: ContainerToolService): ToolDefinition {
 export async function apply(ctx: ContainerToolsContext): Promise<void> {
   const service = ctx.discordBotContainers;
   await service.ready;
-  const available = service.available;
 
-  if (!available) {
-    ctx.logger.warn('container tools disabled; only web tools remain', service.status());
+  const definitions = [
+    bashTool(service),
+    readTool(service),
+    writeTool(service),
+    editTool(service),
+    listTool(service),
+    globTool(service),
+    grepTool(service)
+  ];
+  let registered = false;
+  const registerAll = (): void => {
+    if (registered) return;
+    registered = true;
+    for (const tool of definitions) ctx.tools.register(tool);
+  };
+
+  if (service.available) {
+    registerAll();
   } else {
-    for (const tool of [
-      bashTool(service),
-      readTool(service),
-      writeTool(service),
-      editTool(service),
-      listTool(service),
-      globTool(service),
-      grepTool(service)
-    ]) {
-      ctx.tools.register(tool);
-    }
+    ctx.logger.info('container tools deferred until an engine is available', service.status());
+    ctx.effect?.(() => service.onAvailable(registerAll), 'container tools: deferred registration');
   }
 
-  const allowed = new Set<string>(available ? ALL_TOOLS : WEB_TOOLS);
   ctx.tools.guard((exec) =>
-    allowed.has(exec.name)
+    ALL_TOOLS.has(exec.name)
       ? undefined
       : `tool "${exec.name}" is not allowed in the Discord bot preset`
   );
   ctx.logger.info('container tool registry ready', {
-    available,
-    expected: [...allowed]
+    available: service.available,
+    expected: [...ALL_TOOLS]
   });
 }

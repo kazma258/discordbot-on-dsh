@@ -27,7 +27,9 @@ describe('normalizeSettings', () => {
       ownerUserId: '',
       wakeQuietMs: 15_000,
       wakeMaxDelayMs: 90_000,
-      backfillLimit: 300
+      backfillLimit: 300,
+      visionProvider: '',
+      visionModel: ''
     });
   });
 

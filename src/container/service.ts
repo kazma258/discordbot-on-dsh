@@ -23,6 +23,12 @@ export interface ContainerServiceOptions {
   readonly logger: Logger;
   /** Test seam; production resolves rootless Podman/Docker. */
   readonly engine?: ContainerEngineLike;
+  /** Test seam for engine detection; defaults to detectEngine(). */
+  readonly detect?: () => Promise<EngineInfo | undefined>;
+  /** Delay between refresh attempts (default 1000ms). */
+  readonly refreshDelayMs?: number;
+  /** Maximum refresh attempts (default 3). */
+  readonly refreshAttempts?: number;
 }
 
 export interface ContainerStatus {
@@ -33,14 +39,19 @@ export interface ContainerStatus {
 }
 
 const MAX_TIMEOUT_SECONDS = 600;
+/** Engine probes during a health check must not hang on a dead daemon. */
+const REPROBE_TIMEOUT_MS = 3_000;
 
 export class ContainerToolService {
   readonly ready: Promise<void>;
   private managerValue?: ContainerManager;
   private readonly bindings = new Map<string, SessionBinding>();
+  private readonly availableListeners = new Set<() => void>();
   private engineInfo?: EngineInfo;
   private error?: string;
   private disposed = false;
+  private refreshing?: Promise<boolean>;
+  private reprobing?: Promise<boolean>;
 
   constructor(private readonly options: ContainerServiceOptions) {
     this.ready = this.initialize();
@@ -51,7 +62,9 @@ export class ContainerToolService {
       const engine =
         this.options.engine ??
         (await (async () => {
-          const info = await detectEngine(this.options.logger);
+          const detect =
+            this.options.detect ?? (() => detectEngine(this.options.logger));
+          const info = await detect();
           if (!info) return undefined;
           return new LocalContainerEngine(
             info,
@@ -87,6 +100,116 @@ export class ContainerToolService {
 
   get available(): boolean {
     return this.managerValue !== undefined;
+  }
+
+  /**
+   * Retry engine detection after the user starts Docker. No-op when the
+   * service is already usable; concurrent calls share one attempt.
+   */
+  async refresh(): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.available) return true;
+    const running = this.refreshing;
+    if (running !== undefined) return running;
+    this.refreshing = this.runRefresh().finally(() => {
+      this.refreshing = undefined;
+    });
+    return this.refreshing;
+  }
+
+  private async runRefresh(): Promise<boolean> {
+    const attempts = Math.max(1, this.options.refreshAttempts ?? 3);
+    const delay = Math.max(0, this.options.refreshDelayMs ?? 1_000);
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      this.error = undefined;
+      this.engineInfo = undefined;
+      await this.initialize();
+      if (this.available) {
+        for (const listener of [...this.availableListeners]) {
+          try {
+            listener();
+          } catch (error) {
+            this.options.logger.warn('container availability listener failed', { error });
+          }
+        }
+        return true;
+      }
+      if (attempt < attempts && delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Re-detect the engine even when it is currently usable. Health checks call
+   * this to notice a stopped daemon; `refresh()` keeps its retry-only meaning.
+   */
+  async reprobe(): Promise<boolean> {
+    if (this.disposed) return false;
+    const running = this.reprobing;
+    if (running !== undefined) return running;
+    this.reprobing = this.runReprobe().finally(() => {
+      this.reprobing = undefined;
+    });
+    return this.reprobing;
+  }
+
+  private async runReprobe(): Promise<boolean> {
+    try {
+      const info = this.options.engine
+        ? this.options.engine.info
+        : await (this.options.detect ??
+            (() => detectEngine(this.options.logger, { timeoutMs: REPROBE_TIMEOUT_MS })))();
+      if (!info) {
+        this.error = 'no usable Podman or Docker engine';
+        this.engineInfo = undefined;
+        await this.dropManager();
+        return false;
+      }
+      if (this.available && this.engineInfo?.kind === info.kind) {
+        this.engineInfo = info;
+        this.error = undefined;
+        return true;
+      }
+      await this.dropManager();
+      await this.initialize();
+      if (this.available) {
+        for (const listener of [...this.availableListeners]) {
+          try {
+            listener();
+          } catch (error) {
+            this.options.logger.warn('container availability listener failed', { error });
+          }
+        }
+      }
+      return this.available;
+    } catch (error) {
+      this.error = error instanceof Error ? error.message : String(error);
+      this.options.logger.warn('container engine reprobe failed', { error });
+      await this.dropManager();
+      return false;
+    }
+  }
+
+  private async dropManager(): Promise<void> {
+    const manager = this.managerValue;
+    this.managerValue = undefined;
+    if (manager === undefined) return;
+    try {
+      await manager.dispose();
+    } catch (error) {
+      this.options.logger.warn('failed to dispose the previous container manager', { error });
+    }
+  }
+
+  /** Notify when the engine becomes usable after a refresh. */
+  onAvailable(listener: () => void): () => void {
+    this.availableListeners.add(listener);
+    return () => {
+      this.availableListeners.delete(listener);
+    };
   }
 
   status(): ContainerStatus {
@@ -205,6 +328,7 @@ export class ContainerToolService {
     await this.managerValue?.dispose();
     this.managerValue = undefined;
     this.bindings.clear();
+    this.availableListeners.clear();
   }
 
   get isDisposed(): boolean {

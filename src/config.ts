@@ -18,6 +18,12 @@ export interface VideoJobConfig {
   readonly maxQueue: number;
 }
 
+export interface VisionSettings {
+  /** Multi-modal provider/model used only for background image analysis. */
+  readonly provider: string;
+  readonly model: string;
+}
+
 export interface WakeSettings {
   /** 安靜窗：最後一則事件後多久沒有新訊息才喚醒模型。 */
   readonly quietMs: number;
@@ -42,6 +48,8 @@ export interface DiscordPluginConfig {
   readonly wake: WakeSettings;
   /** Max messages to backfill per channel after a restart; 0 disables. */
   readonly backfillLimit: number;
+  /** Optional vision model for background image analysis; absent disables it. */
+  readonly vision?: VisionSettings;
   readonly videoJobs?: VideoJobConfig;
 }
 
@@ -64,4 +72,8 @@ export interface DiscordPluginSettings {
   readonly wakeMaxDelayMs: number;
   /** Max messages to backfill per channel after a restart; 0 disables. */
   readonly backfillLimit: number;
+  /** Multi-modal provider used for background image analysis; '' disables. */
+  readonly visionProvider: string;
+  /** Multi-modal model used for background image analysis; '' disables. */
+  readonly visionModel: string;
 }

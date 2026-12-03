@@ -26,7 +26,9 @@ window.__ModuleLoader__.load({
       videoPackage: '',
       wakeQuietMs: '15000',
       wakeMaxDelayMs: '90000',
-      backfillLimit: '300'
+      backfillLimit: '300',
+      visionProvider: '',
+      visionModel: ''
     };
 
     var pageStyle = {
@@ -164,6 +166,22 @@ window.__ModuleLoader__.load({
       fontSize: '11px'
     };
 
+    var FIELD_LABELS = {
+      preset: 'Agent Preset',
+      provider: 'Provider',
+      model: 'Model',
+      reasoningEffort: 'Reasoning Effort',
+      replyTimeoutMs: 'Reply Timeout',
+      speechCooldownMs: 'Speech Cooldown',
+      logLevel: 'Log Level',
+      videoPackage: '影片分析套件',
+      wakeQuietMs: 'Wake Quiet',
+      wakeMaxDelayMs: 'Wake Max Delay',
+      backfillLimit: 'Backfill Limit',
+      visionProvider: 'Vision Provider',
+      visionModel: 'Vision Model'
+    };
+
     function splitIds(value) {
       return String(value || '')
         .split(/[\s,]+/)
@@ -194,7 +212,10 @@ window.__ModuleLoader__.load({
         ),
         backfillLimit: String(
           typeof current.backfillLimit === 'number' ? current.backfillLimit : 300
-        )
+        ),
+        visionProvider:
+          typeof current.visionProvider === 'string' ? current.visionProvider : '',
+        visionModel: typeof current.visionModel === 'string' ? current.visionModel : ''
       };
     }
 
@@ -314,6 +335,10 @@ window.__ModuleLoader__.load({
       var savedState = React.useState(false);
       var saved = savedState[0];
       var setSaved = savedState[1];
+
+      var restartFieldsState = React.useState([]);
+      var restartFields = restartFieldsState[0];
+      var setRestartFields = restartFieldsState[1];
 
       var tokenSavedState = React.useState(false);
       var tokenSaved = tokenSavedState[0];
@@ -514,6 +539,7 @@ window.__ModuleLoader__.load({
 
       function setField(field, value) {
         setSaved(false);
+        setRestartFields([]);
         setNotice(null, '');
         setDraft(function (previous) {
           var next = Object.assign({}, previous);
@@ -563,17 +589,28 @@ window.__ModuleLoader__.load({
             ['videoPackage', draft.videoPackage.trim()],
             ['wakeQuietMs', wakeQuiet],
             ['wakeMaxDelayMs', wakeMaxDelay],
-            ['backfillLimit', backfillLimit]
+            ['backfillLimit', backfillLimit],
+            ['visionProvider', draft.visionProvider.trim()],
+            ['visionModel', draft.visionModel.trim()]
           ];
 
+          var before = fromValue(snapshot.value);
+          var changed = [];
           for (var index = 0; index < values.length; index += 1) {
             var field = values[index][0];
-            var accepted = await form.set(field, values[index][1]);
+            var next = values[index][1];
+            if (String(before[field] ?? '') !== String(next ?? '')) changed.push(field);
+            var accepted = await form.set(field, next);
             if (!accepted) throw new Error('Host 拒絕寫入 ' + field);
           }
 
           setSaved(true);
-          setNotice('success', '設定已儲存到 DSH profile。重啟 DSH 後由 host plugin 套用。');
+          setRestartFields(changed);
+          if (changed.length === 0) {
+            setNotice('success', '沒有設定變更。');
+          } else {
+            setNotice('success', '設定已儲存。');
+          }
         } catch (error) {
           setNotice('error', '儲存失敗：' + (error instanceof Error ? error.message : String(error)));
         } finally {
@@ -618,7 +655,94 @@ window.__ModuleLoader__.load({
         }
       }
 
+      var containerState = React.useState({ status: 'idle', detail: null, error: '' });
+      var container = containerState[0];
+      var setContainer = containerState[1];
+
+      var refreshContainer = React.useCallback(function (probe) {
+        setContainer({ status: 'loading', detail: null, error: '' });
+        var request = probe
+          ? fetch('/discord-bot/container/refresh', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: '{}'
+            })
+          : fetch('/discord-bot/container', { credentials: 'same-origin' });
+        request
+          .then(function (response) {
+            return response.json().then(function (body) {
+              if (!response.ok || body.ok === false) {
+                throw new Error(body && body.error ? String(body.error) : 'HTTP ' + response.status);
+              }
+              setContainer({ status: 'ready', detail: body.status, error: '' });
+            });
+          })
+          .catch(function (error) {
+            setContainer({
+              status: 'error',
+              detail: null,
+              error: error instanceof Error ? error.message : String(error)
+            });
+          });
+      }, []);
+
+      React.useEffect(function () {
+        refreshContainer(false);
+      }, [refreshContainer]);
+
+      var healthState = React.useState({ status: 'loading', checks: [], error: '' });
+      var health = healthState[0];
+      var setHealth = healthState[1];
+
+      var refreshHealth = React.useCallback(function (probe) {
+        setHealth(function (previous) {
+          return { status: 'loading', checks: previous.checks, error: '' };
+        });
+        return fetch(probe ? '/discord-bot/health?probe=1' : '/discord-bot/health', {
+          credentials: 'same-origin'
+        })
+          .then(function (response) {
+            return response.json().then(function (body) {
+              if (!response.ok) {
+                throw new Error(body && body.error ? String(body.error) : 'HTTP ' + response.status);
+              }
+              setHealth({
+                status: 'ready',
+                checks: Array.isArray(body.checks) ? body.checks : [],
+                error: ''
+              });
+            });
+          })
+          .catch(function (error) {
+            setHealth({
+              status: 'error',
+              checks: [],
+              error: error instanceof Error ? error.message : String(error)
+            });
+          });
+      }, []);
+
+      React.useEffect(function () {
+        refreshHealth(false);
+      }, [refreshHealth]);
+
+      function healthColor(state) {
+        return state === 'ok' ? '#2f9e67' : state === 'warn' ? '#d9a400' : '#e5484d';
+      }
+
+      function healthLabel(state) {
+        return state === 'ok' ? '正常' : state === 'warn' ? '注意' : '異常';
+      }
+
       var providerGroups = catalog.status === 'ready' ? catalog.groups : [];
+      var visionGroup = providerGroups.find(function (group) {
+        return group.id === draft.visionProvider;
+      });
+      var visionOptions = visionGroup && Array.isArray(visionGroup.models)
+        ? visionGroup.models
+        : [];
+
       var selectedGroup = providerGroups.find(function (group) {
         return group.id === draft.provider;
       });
@@ -672,6 +796,43 @@ window.__ModuleLoader__.load({
             ? { kind: 'error', text: '此 DSH profile 目前是唯讀，無法儲存設定。' }
             : null)
         }),
+        h('section', { style: cardStyle },
+          h('h3', { style: sectionTitleStyle }, '系統狀態'),
+          h('p', { style: hintStyle },
+            '面板只做顯示與重查；修復動作留在各自的設定卡。',
+            h(Hint, { text: '「全部重新檢查」會實際探測容器引擎與 yt-dlp；平常只讀 5 秒快取。' })
+          ),
+          health.status === 'error'
+            ? h('p', { style: Object.assign({}, statusStyle, { color: '#e5484d' }) },
+                '讀取失敗：' + health.error)
+            : health.checks.length === 0
+              ? h('p', { style: statusStyle }, '檢查中…')
+              : h('div', { style: { display: 'grid', gap: '6px' } },
+                  health.checks.map(function (check) {
+                    return h('p', {
+                      key: check.id,
+                      style: Object.assign({}, statusStyle, {
+                        display: 'flex',
+                        gap: '8px',
+                        alignItems: 'baseline'
+                      })
+                    },
+                      h('span', {
+                        style: Object.assign({}, badgeStyle, { color: healthColor(check.state) })
+                      }, healthLabel(check.state)),
+                      h('span', null, check.label + '：' + check.detail)
+                    );
+                  })
+                ),
+          h('div', { style: rowStyle },
+            h('button', {
+              type: 'button',
+              disabled: health.status === 'loading',
+              onClick: function () { refreshHealth(true); },
+              style: secondaryButtonStyle
+            }, health.status === 'loading' ? '檢查中…' : '全部重新檢查')
+          )
+        ),
         h('section', { style: cardStyle },
           h('h3', { style: sectionTitleStyle }, 'Discord 連線'),
           h('div', { style: rowStyle },
@@ -928,6 +1089,100 @@ window.__ModuleLoader__.load({
             : null
         ),
         h('section', { style: cardStyle },
+          h('h3', { style: sectionTitleStyle }, '圖片分析'),
+          h('p', { style: hintStyle },
+            '留空 = 關閉。填入後，圖片附件與直鏈圖片／GIF 連結會在背景用多模態模型分析。',
+            h(Hint, {
+              text: '需要支援圖片輸入的模型；只支援直鏈（.png/.jpg/.jpeg/.webp/.gif），tenor/giphy 頁面不解析。GIF 只取第一幀。'
+            })
+          ),
+          h('div', { style: gridStyle },
+            h(Field, {
+              label: 'Vision Provider',
+              hint: catalog.status === 'ready'
+                ? '選項來自 DSH model catalog；選「停用」就不做圖片分析。'
+                : '模型目錄讀取失敗，改為手動輸入。'
+            },
+              catalog.status === 'ready'
+                ? h('select', {
+                    value: draft.visionProvider,
+                    onChange: function (event) {
+                      setField('visionProvider', event.target.value);
+                      setField('visionModel', '');
+                    },
+                    style: inputStyle
+                  },
+                    h('option', { value: '' }, '停用（不分析）'),
+                    draft.visionProvider && !providerGroups.some(function (group) {
+                      return group.id === draft.visionProvider;
+                    })
+                      ? h('option', { value: draft.visionProvider }, draft.visionProvider + '（目前設定）')
+                      : null,
+                    providerGroups.map(function (group) {
+                      return h('option', { key: group.id, value: group.id }, group.name || group.id);
+                    })
+                  )
+                : h('input', {
+                    value: draft.visionProvider,
+                    placeholder: 'dsh-opencode-go',
+                    onChange: function (event) { setField('visionProvider', event.target.value); },
+                    style: inputStyle
+                  })
+            ),
+            h(Field, {
+              label: 'Vision Model',
+              hint: '支援圖片輸入的模型；provider 與 model 都選才會啟用。'
+            },
+              catalog.status === 'ready' && draft.visionProvider !== ''
+                ? h('select', {
+                    value: draft.visionModel,
+                    onChange: function (event) { setField('visionModel', event.target.value); },
+                    style: inputStyle
+                  },
+                    h('option', { value: '' }, '請選擇模型'),
+                    draft.visionModel && !visionOptions.some(function (model) {
+                      return model.id === draft.visionModel;
+                    })
+                      ? h('option', { value: draft.visionModel }, draft.visionModel + '（目前設定）')
+                      : null,
+                    visionOptions.map(function (model) {
+                      return h('option', { key: model.id, value: model.id }, model.name || model.id);
+                    })
+                  )
+                : h('input', {
+                    value: draft.visionModel,
+                    placeholder: draft.visionProvider === '' ? '先選 provider' : 'gpt-6-luna',
+                    disabled: catalog.status === 'ready' && draft.visionProvider === '',
+                    onChange: function (event) { setField('visionModel', event.target.value); },
+                    style: inputStyle
+                  })
+            )
+          )
+        ),
+        h('section', { style: cardStyle },
+          h('h3', { style: sectionTitleStyle }, '容器'),
+          h('p', { style: hintStyle },
+            '模型在頻道 workspace 裡執行程式與讀寫檔案的沙箱。',
+            h(Hint, {
+              text: '找不到可用的 Podman 或 Docker 時，container 工具會停用；bot 仍可正常對話。'
+            })
+          ),
+          container.status === 'error'
+            ? h('p', { style: Object.assign({}, statusStyle, { color: '#e5484d' }) },
+                '讀取失敗：' + container.error)
+            : h('p', { style: statusStyle }, '狀態與引擎詳見上方「系統狀態」。'),
+          h('div', { style: rowStyle },
+            h('button', {
+              type: 'button',
+              disabled: container.status === 'loading' || health.status === 'loading',
+              onClick: function () {
+                refreshHealth(true).then(function () { refreshContainer(false); });
+              },
+              style: secondaryButtonStyle
+            }, container.status === 'loading' ? '偵測中…' : '重新偵測')
+          )
+        ),
+        h('section', { style: cardStyle },
           h('h3', { style: sectionTitleStyle }, '進階'),
           h('div', { style: gridStyle },
             h(Field, {
@@ -1034,11 +1289,17 @@ window.__ModuleLoader__.load({
             onClick: saveSettings,
             style: saved ? successButtonStyle : primaryButtonStyle
           }, saved ? '已儲存 ✓' : busy ? '儲存中…' : '儲存設定'),
-          snapshot.writable === false
-            ? h('span', { style: statusStyle }, 'profile 唯讀')
-            : saved
-              ? h('span', { style: statusStyle }, '已寫入 profile')
-              : null
+          restartFields.length > 0
+            ? h('span', { style: Object.assign({}, statusStyle, { color: '#d97706' }) },
+                '需重啟 DSH 才會套用：' +
+                  restartFields.map(function (field) {
+                    return FIELD_LABELS[field] || field;
+                  }).join('、'))
+            : snapshot.writable === false
+              ? h('span', { style: statusStyle }, 'profile 唯讀')
+              : saved
+                ? h('span', { style: statusStyle }, '已寫入 profile')
+                : null
         )
       );
     }

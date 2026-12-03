@@ -14,20 +14,36 @@ interface FakeRegistry {
   guard?: (exec: { name: string }) => string | undefined;
 }
 
-function fakeService(available: boolean): ContainerToolService {
+type FakeService = ContainerToolService & { triggerAvailable(): void };
+
+function fakeService(available: boolean): FakeService {
+  const listeners = new Set<() => void>();
   return {
     ready: Promise.resolve(),
     available,
     status: () => ({ available }),
     runBash: async () => ({ stdout: 'pwd\n', stderr: '', exitCode: 0, timedOut: false }),
-    runFs: async () => ({})
-  } as unknown as ContainerToolService;
+    runFs: async () => ({}),
+    onAvailable(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    triggerAvailable() {
+      for (const listener of [...listeners]) listener();
+    }
+  } as unknown as FakeService;
 }
 
 function setup(available: boolean) {
   const registry: FakeRegistry = { names: [], definitions: new Map() };
+  const service = fakeService(available);
   const ctx = {
-    discordBotContainers: fakeService(available),
+    discordBotContainers: service,
+    effect(execute: () => () => void) {
+      execute();
+    },
     tools: {
       register(definition: FakeDefinition) {
         registry.names.push(definition.name);
@@ -41,7 +57,7 @@ function setup(available: boolean) {
     },
     logger: { info() {}, warn() {}, error() {} }
   };
-  return { ctx, registry };
+  return { ctx, registry, service };
 }
 
 describe('container tools preset', () => {
@@ -67,11 +83,24 @@ describe('container tools preset', () => {
     ).resolves.toMatchObject({ stdout: 'pwd\n', exitCode: 0 });
   });
 
-  it('registers no container tools when no engine is available', async () => {
-    const { ctx, registry } = setup(false);
+  it('defers container tools until an engine becomes available', async () => {
+    const { ctx, registry, service } = setup(false);
     await apply(ctx as never);
     expect(registry.names).toEqual([]);
     expect(registry.guard?.({ name: 'web_search' })).toBeUndefined();
-    expect(registry.guard?.({ name: 'container_bash' })).toMatch(/not allowed/);
+    expect(registry.guard?.({ name: 'container_bash' })).toBeUndefined();
+
+    service.triggerAvailable();
+    expect(registry.names.sort()).toEqual([
+      'container_bash',
+      'container_edit',
+      'container_glob',
+      'container_grep',
+      'container_list',
+      'container_read',
+      'container_write'
+    ]);
+    service.triggerAvailable();
+    expect(registry.names).toHaveLength(7);
   });
 });

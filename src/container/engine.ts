@@ -105,24 +105,24 @@ export function rankCandidates(candidates: readonly EngineInfo[]): EngineCandida
     .sort((a, b) => a.rank - b.rank);
 }
 
-async function probePodman(): Promise<EngineInfo | undefined> {
+async function probePodman(timeoutMs?: number): Promise<EngineInfo | undefined> {
   const result = await runProcess('podman', [
     'info',
     '--format',
     '{{.Host.Security.Rootless}}'
-  ]);
+  ], timeoutMs === undefined ? {} : { timeoutMs });
   if (result.code !== 0) return undefined;
   const output = result.stdout.trim().toLowerCase();
   if (output !== 'true' && output !== 'false') return undefined;
   return { kind: 'podman', rootless: output === 'true' };
 }
 
-async function probeDocker(): Promise<EngineInfo | undefined> {
+async function probeDocker(timeoutMs?: number): Promise<EngineInfo | undefined> {
   const result = await runProcess('docker', [
     'info',
     '--format',
     '{{json .SecurityOptions}}'
-  ]);
+  ], timeoutMs === undefined ? {} : { timeoutMs });
   if (result.code !== 0) return undefined;
   let options: unknown;
   try {
@@ -134,11 +134,14 @@ async function probeDocker(): Promise<EngineInfo | undefined> {
   return { kind: 'docker', rootless: /rootless/i.test(text) };
 }
 
-export async function detectEngine(logger: Logger): Promise<EngineInfo | undefined> {
+export async function detectEngine(
+  logger: Logger,
+  opts: { timeoutMs?: number } = {}
+): Promise<EngineInfo | undefined> {
   const candidates: EngineInfo[] = [];
-  const podman = await probePodman();
+  const podman = await probePodman(opts.timeoutMs);
   if (podman) candidates.push(podman);
-  const docker = await probeDocker();
+  const docker = await probeDocker(opts.timeoutMs);
   if (docker) candidates.push(docker);
   const ranked = rankCandidates(candidates);
   const selected = ranked[0];
