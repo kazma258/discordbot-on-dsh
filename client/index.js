@@ -657,42 +657,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      var containerState = React.useState({ status: 'idle', detail: null, error: '' });
-      var container = containerState[0];
-      var setContainer = containerState[1];
-
-      var refreshContainer = React.useCallback(function (probe) {
-        setContainer({ status: 'loading', detail: null, error: '' });
-        var request = probe
-          ? fetch('/discord-bot/container/refresh', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: { 'content-type': 'application/json' },
-              body: '{}'
-            })
-          : fetch('/discord-bot/container', { credentials: 'same-origin' });
-        request
-          .then(function (response) {
-            return response.json().then(function (body) {
-              if (!response.ok || body.ok === false) {
-                throw new Error(body && body.error ? String(body.error) : 'HTTP ' + response.status);
-              }
-              setContainer({ status: 'ready', detail: body.status, error: '' });
-            });
-          })
-          .catch(function (error) {
-            setContainer({
-              status: 'error',
-              detail: null,
-              error: error instanceof Error ? error.message : String(error)
-            });
-          });
-      }, []);
-
-      React.useEffect(function () {
-        refreshContainer(false);
-      }, [refreshContainer]);
-
       var healthState = React.useState({ status: 'loading', checks: [], error: '' });
       var health = healthState[0];
       var setHealth = healthState[1];
@@ -760,6 +724,16 @@ window.__ModuleLoader__.load({
         return state === 'ok' ? '正常' : state === 'warn' ? '注意' : '異常';
       }
 
+      function healthHint(id) {
+        if (id === 'video') {
+          return '實跑 bin/yt-dlp --version，再用 npx 抓一支影片跑 mcp-video-analyzer；首次約 1–3 分鐘。';
+        }
+        if (id === 'vision') {
+          return '向 DSH 模型目錄查詢 provider 與 model 是否存在；不呼叫模型。';
+        }
+        return '執行 docker／podman info 重新偵測引擎（3 秒逾時）；沒有引擎就轉紅。';
+      }
+
       var providerGroups = catalog.status === 'ready' ? catalog.groups : [];
       var visionGroup = providerGroups.find(function (group) {
         return group.id === draft.visionProvider;
@@ -823,10 +797,6 @@ window.__ModuleLoader__.load({
         }),
         h('section', { style: cardStyle },
           h('h3', { style: sectionTitleStyle }, '系統狀態'),
-          h('p', { style: hintStyle },
-            '按一次就依序檢查三項，並跑一次 yt-dlp → 分析流程。',
-            h(Hint, { text: '分析流程會真的抓一支影片跑 mcp-video-analyzer；首次下載套件約 1–3 分鐘。只看狀態可按重新整理。' })
-          ),
           health.status === 'error'
             ? h('p', { style: Object.assign({}, statusStyle, { color: '#e5484d' }) },
                 '讀取失敗：' + health.error)
@@ -845,7 +815,8 @@ window.__ModuleLoader__.load({
                       h('span', {
                         style: Object.assign({}, badgeStyle, { color: healthColor(check.state) })
                       }, healthLabel(check.state)),
-                      h('span', null, check.label + '：' + check.detail)
+                      h('span', null, check.label + '：' + check.detail),
+                      h(Hint, { text: healthHint(check.id) })
                     );
                   })
                 ),
@@ -1105,8 +1076,7 @@ window.__ModuleLoader__.load({
           ),
           ytDlp.text
             ? h('p', { style: Object.assign({}, statusStyle, { color: ytDlp.status === 'failed' ? '#e5484d' : ytDlp.status === 'ok' ? '#2f9e67' : undefined }) }, ytDlp.text)
-            : null,
-          h('p', { style: statusStyle }, 'yt-dlp → 分析流程的驗證已移到上方「系統狀態」。')
+            : null
         ),
         h('section', { style: cardStyle },
           h('h3', { style: sectionTitleStyle }, '圖片分析'),
@@ -1177,29 +1147,6 @@ window.__ModuleLoader__.load({
                     style: inputStyle
                   })
             )
-          )
-        ),
-        h('section', { style: cardStyle },
-          h('h3', { style: sectionTitleStyle }, '容器'),
-          h('p', { style: hintStyle },
-            '模型在頻道 workspace 裡執行程式與讀寫檔案的沙箱。',
-            h(Hint, {
-              text: '找不到可用的 Podman 或 Docker 時，container 工具會停用；bot 仍可正常對話。'
-            })
-          ),
-          container.status === 'error'
-            ? h('p', { style: Object.assign({}, statusStyle, { color: '#e5484d' }) },
-                '讀取失敗：' + container.error)
-            : h('p', { style: statusStyle }, '狀態與引擎詳見上方「系統狀態」。'),
-          h('div', { style: rowStyle },
-            h('button', {
-              type: 'button',
-              disabled: container.status === 'loading' || health.status === 'loading',
-              onClick: function () {
-                refreshHealth(true).then(function () { refreshContainer(false); });
-              },
-              style: secondaryButtonStyle
-            }, container.status === 'loading' ? '偵測中…' : '重新偵測')
           )
         ),
         h('section', { style: cardStyle },
