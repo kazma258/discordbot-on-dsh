@@ -28,7 +28,8 @@ window.__ModuleLoader__.load({
       wakeMaxDelayMs: '90000',
       backfillLimit: '300',
       visionProvider: '',
-      visionModel: ''
+      visionModel: '',
+      dmUserIds: ''
     };
 
     var pageStyle = {
@@ -179,7 +180,8 @@ window.__ModuleLoader__.load({
       wakeMaxDelayMs: 'Wake Max Delay',
       backfillLimit: 'Backfill Limit',
       visionProvider: 'Vision Provider',
-      visionModel: 'Vision Model'
+      visionModel: 'Vision Model',
+      dmUserIds: '允許私訊的 User ID'
     };
 
     function splitIds(value) {
@@ -215,7 +217,8 @@ window.__ModuleLoader__.load({
         ),
         visionProvider:
           typeof current.visionProvider === 'string' ? current.visionProvider : '',
-        visionModel: typeof current.visionModel === 'string' ? current.visionModel : ''
+        visionModel: typeof current.visionModel === 'string' ? current.visionModel : '',
+        dmUserIds: splitIds(current.dmUserIds).join(', ')
       };
     }
 
@@ -593,7 +596,8 @@ window.__ModuleLoader__.load({
             ['wakeMaxDelayMs', wakeMaxDelay],
             ['backfillLimit', backfillLimit],
             ['visionProvider', draft.visionProvider.trim()],
-            ['visionModel', draft.visionModel.trim()]
+            ['visionModel', draft.visionModel.trim()],
+            ['dmUserIds', splitIds(draft.dmUserIds)]
           ];
 
           var before = fromValue(snapshot.value);
@@ -880,6 +884,17 @@ window.__ModuleLoader__.load({
             '儲存後需重啟 DSH 才會重新連線。',
             h(Hint, {
               text: 'Token 由 DSH credentials 管理，不寫入 cordis.patch.yml。讀取預設關閉：具管理員權限的使用者在頻道輸入 /deeplook 開啟，/deeplook mode:off 關閉。bot 只能看到其身分組有權限的頻道。'
+            })
+          ),
+          h(Field, {
+            label: '允許私訊的 User ID',
+            hint: '留空 = 關閉私訊；ownerUserId 自動算進去。多個用逗號分隔。'
+          },
+            h('input', {
+              value: draft.dmUserIds,
+              placeholder: '123456789012345678',
+              onChange: function (event) { setField('dmUserIds', event.target.value); },
+              style: inputStyle
             })
           )
         ),

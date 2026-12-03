@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { dmAllowlistOf } from '../src/config.js';
 import { Config, normalizeSettings } from '../src/index.js';
 
 describe('normalizeSettings', () => {
@@ -29,7 +30,8 @@ describe('normalizeSettings', () => {
       wakeMaxDelayMs: 90_000,
       backfillLimit: 300,
       visionProvider: '',
-      visionModel: ''
+      visionModel: '',
+      dmUserIds: []
     });
   });
 
@@ -82,5 +84,27 @@ describe('normalizeSettings', () => {
       speechCooldownMs: 0,
       logLevel: 'info'
     });
+  });
+});
+
+describe('dm allowlist', () => {
+  it('keeps only well-formed snowflake ids and dedupes', () => {
+    expect(
+      normalizeSettings({
+        dmUserIds: ['123456789012345678', '12345', 'abc', '123456789012345678', 42]
+      }).dmUserIds
+    ).toEqual(['123456789012345678']);
+  });
+
+  it('adds ownerUserId as one whole id', () => {
+    const settings = normalizeSettings({ ownerUserId: '111111111111111111' });
+    const set = dmAllowlistOf(settings);
+
+    expect([...set]).toEqual(['111111111111111111']);
+    expect(set.has('1')).toBe(false);
+  });
+
+  it('drops an ownerUserId that is not a snowflake', () => {
+    expect(dmAllowlistOf(normalizeSettings({ ownerUserId: '12345' })).size).toBe(0);
   });
 });

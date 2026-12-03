@@ -9,7 +9,7 @@ import z from '@deepseek-ai/schemastery';
 import { ChannelAccessStore } from './access.js';
 import { LocalSessionBackend } from './backend/local.js';
 import { DiscordBridge } from './bot.js';
-import type { DiscordPluginConfig, DiscordPluginSettings } from './config.js';
+import { dmAllowlistOf, type DiscordPluginConfig, type DiscordPluginSettings } from './config.js';
 import { SessionEventBus } from './events.js';
 import { createLogger, isLogLevel, type Logger } from './logger.js';
 import { ChannelModeStore } from './mode.js';
@@ -103,7 +103,8 @@ export const Config = z.object({
   wakeMaxDelayMs: z.number().default(90_000).volatile(),
   backfillLimit: z.number().default(300).volatile(),
   visionProvider: z.string().default('').volatile(),
-  visionModel: z.string().default('').volatile()
+  visionModel: z.string().default('').volatile(),
+  dmUserIds: z.array(z.string()).default([]).volatile()
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -215,6 +216,16 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
       : 90_000;
   const rawVisionProvider = readVolatile<unknown>(raw.visionProvider, '');
   const rawVisionModel = readVolatile<unknown>(raw.visionModel, '');
+  const rawDmUserIds = readVolatile<unknown>(raw.dmUserIds, []);
+  const dmUserIds = Array.isArray(rawDmUserIds)
+    ? [
+        ...new Set(
+          rawDmUserIds.filter(
+            (id): id is string => typeof id === 'string' && /^\d{17,20}$/.test(id)
+          )
+        )
+      ]
+    : [];
   const rawBackfillLimit = readVolatile<unknown>(raw.backfillLimit, 300);
   const backfillLimit =
     typeof rawBackfillLimit === 'number' &&
@@ -239,7 +250,8 @@ export function normalizeSettings(input: unknown): DiscordPluginSettings {
     wakeMaxDelayMs,
     backfillLimit,
     visionProvider: typeof rawVisionProvider === 'string' ? rawVisionProvider.trim() : '',
-    visionModel: typeof rawVisionModel === 'string' ? rawVisionModel.trim() : ''
+    visionModel: typeof rawVisionModel === 'string' ? rawVisionModel.trim() : '',
+    dmUserIds
   };
 }
 
@@ -774,7 +786,9 @@ export function apply(ctx: PluginContext, rawConfig: unknown = {}): void {
           maxQueue: envPositiveInt('DSH_DISCORD_VIDEO_QUEUE', 8, 1, 32)
         } })
       };
-      bridge = new DiscordBridge(config, backend, access, modes, logger, imageJobs);
+      bridge = new DiscordBridge(config, backend, access, modes, logger, imageJobs, () =>
+        dmAllowlistOf(normalizeSettings(rawConfig))
+      );
       await bridge.start();
       writeStatus('started', {
         tokenConfigured: true,

@@ -6,7 +6,7 @@ import type { Logger } from '../logger.js';
 import { cleanDshReply, formatDshPrompt } from '../prompt.js';
 import { KeyedQueue } from '../queue.js';
 import { loadSessionState, saveSessionState, type SessionRecord } from '../state.js';
-import { formatGuildSessionTitle } from '../title.js';
+import { formatDirectSessionTitle, formatGuildSessionTitle } from '../title.js';
 import type {
   GuildAdminBackend,
   ChannelErrorInfo,
@@ -421,7 +421,10 @@ export class LocalSessionBackend implements GuildAdminBackend {
     const existing = this.connections.get(guildId);
     if (existing) return existing;
 
-    const title = formatGuildSessionTitle(message.guildName, guildId);
+    const title =
+      message.direct === true
+        ? formatDirectSessionTitle(message.channelName)
+        : formatGuildSessionTitle(message.guildName, guildId);
     let record = this.records.get(guildId);
     if (record && record.preset !== this.presetId) {
       this.logger.warn('session preset changed; recreating', {

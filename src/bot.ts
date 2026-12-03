@@ -2,14 +2,18 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import {
+  ChannelType,
   Client,
   Events,
   GatewayIntentBits,
+  Partials,
   type ChatInputCommandInteraction,
   type Guild,
   type GuildTextBasedChannel,
   type Interaction,
+  type DMChannel,
   type Message,
+  type TextBasedChannel,
   type User
 } from 'discord.js';
 
@@ -62,6 +66,8 @@ import type { GuildAdminBackend, IncomingDiscordMessage } from './types.js';
 import { VideoAnalyzer, type VideoAnalysis } from './video/analyzer.js';
 import { VideoJobManager, type VideoJob } from './video/jobs.js';
 import { extractVideoLink } from './video/links.js';
+
+type SendableTextChannel = DMChannel | GuildTextBasedChannel;
 
 function displayName(user: Pick<User, 'globalName' | 'username'>): string {
   return user.globalName ?? user.username;
@@ -152,7 +158,8 @@ export class DiscordBridge {
     private readonly access: ChannelAccessStore,
     private readonly modes: ChannelModeStore,
     private readonly logger: Logger,
-    private readonly imageJobs?: ImageJobManager
+    private readonly imageJobs?: ImageJobManager,
+    private readonly dmAllowlist: () => ReadonlySet<string> = () => new Set()
   ) {
     const video = config.videoJobs;
     if (video !== undefined) {
@@ -185,8 +192,10 @@ export class DiscordBridge {
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.DirectMessages,
         GatewayIntentBits.MessageContent
-      ]
+      ],
+      partials: [Partials.Channel]
     });
 
     this.client.on(Events.MessageCreate, (message) => {
@@ -692,7 +701,11 @@ export class DiscordBridge {
   }
 
   private async handleMessage(message: Message): Promise<void> {
-    if (message.author.bot || message.system || !message.inGuild()) return;
+    if (message.author.bot || message.system) return;
+    if (!message.inGuild()) {
+      await this.handleDirectMessage(message);
+      return;
+    }
 
     const guildId = message.guildId;
     if (!guildId) return;
@@ -772,7 +785,7 @@ export class DiscordBridge {
           this.logger.debug('could not add video reaction', { messageId: message.id, error });
         });
       } else if (outcome === 'full') {
-        await this.replyVideoQueueFull(message);
+        await this.replyVideoQueueFull(message.channel as GuildTextBasedChannel, message.id);
       } else {
         this.logger.debug('duplicate video message ignored', { messageId: message.id });
       }
@@ -802,7 +815,7 @@ export class DiscordBridge {
             this.logger.debug('could not add image reaction', { messageId: message.id, error });
           });
         } else if (outcome === 'full') {
-          await this.replyImageQueueFull(message);
+          await this.replyImageQueueFull(message.channel as GuildTextBasedChannel, message.id);
         }
         return;
       }
@@ -840,6 +853,126 @@ export class DiscordBridge {
         void this.flushGuild(guildId);
       }
     );
+  }
+
+  /** A DM from an allowlisted user: answer immediately, never through the wake batch. */
+  private async handleDirectMessage(message: Message): Promise<void> {
+    const fetched = await message.channel.fetch().catch((error: unknown) => {
+      this.logger.warn('direct message channel could not be fetched', {
+        channelId: message.channelId,
+        error
+      });
+      return null;
+    });
+    if (fetched === null || fetched.type !== ChannelType.DM) return;
+    const channel = fetched as SendableTextChannel;
+
+    const authorId = message.author.id;
+    if (!this.dmAllowlist().has(authorId)) {
+      this.logger.info('direct message ignored', { authorId, channelId: message.channelId });
+      return;
+    }
+
+    const authorName = displayName(message.author);
+    const text = formatDiscordMessage({
+      authorName,
+      authorId,
+      createdAt: message.createdAt,
+      messageId: message.id,
+      content: message.content,
+      replyTo: null,
+      media: this.mediaOf(message),
+      mentions: new Map<string, string>()
+    });
+
+    const videoAttachment = message.attachments.find(
+      (attachment) => attachment.contentType?.startsWith('video/') ?? false
+    );
+    const videoLink =
+      extractVideoLink(message.content) ??
+      (videoAttachment ? { site: 'direct' as const, url: videoAttachment.url } : null);
+    if (videoLink !== null && this.videoJobs !== undefined) {
+      const outcome = this.videoJobs.enqueue({
+        id: message.id,
+        message,
+        link: videoLink,
+        normalizedText: text,
+        originalContent: message.content,
+        authorName,
+        guildName: 'DM',
+        channelName: authorName,
+        createdAt: message.createdAt
+      });
+      if (outcome === 'queued') {
+        void message.react('👀').catch(() => undefined);
+      } else if (outcome === 'full') {
+        await this.replyVideoQueueFull(channel, message.id);
+      }
+      return;
+    }
+
+    if (this.imageJobs !== undefined) {
+      const imageUrls = this.collectImageUrls(message);
+      if (imageUrls.length > 0) {
+        const outcome = this.imageJobs.enqueue({
+          id: message.id,
+          message,
+          urls: imageUrls,
+          originalText: message.content,
+          authorName,
+          guildName: 'DM',
+          channelName: authorName,
+          createdAt: message.createdAt
+        });
+        if (outcome === 'queued') {
+          void message.react('👀').catch(() => undefined);
+        } else if (outcome === 'full') {
+          await this.replyImageQueueFull(channel, message.id);
+        }
+        return;
+      }
+    }
+
+    let directText = text;
+    if (this.imageJobs === undefined && this.collectImageUrls(message).length > 0) {
+      directText +=
+        '\n[圖片未分析] 這則訊息含圖片，但圖片分析未啟用（Vision Provider／Model 未設定）；你看不到圖片內容，不要假裝看過。';
+    }
+
+    const incoming: IncomingDiscordMessage = {
+      guildId: authorId,
+      guildName: 'DM',
+      channelId: message.channelId,
+      channelName: authorName,
+      messageId: message.id,
+      authorId,
+      authorName,
+      createdAt: message.createdAt,
+      text: directText,
+      replyRequired: true,
+      cooldownActive: false,
+      direct: true
+    };
+
+    let reply: string | null = null;
+    try {
+      reply = await this.handler.onMessage(incoming);
+    } catch (error) {
+      this.logger.warn('direct message prompt failed', { authorId, error });
+      return;
+    }
+
+    const outbound = outboundReply(reply, true);
+    if (outbound === null) return;
+    const rendered = renderEmojiText(outbound, this.applicationEmojis, this.guildEmojis);
+    try {
+      await sendReply(this.asSendable(channel), rendered, { logger: this.logger });
+      this.lastSpokenAt.set(message.channelId, Date.now());
+      this.deliveryStatus.set(message.channelId, 'sent');
+    } catch (error) {
+      this.deliveryStatus.set(message.channelId, 'failed');
+      this.logger.warn('direct reply failed', { channelId: message.channelId, error });
+    }
   }
 
   /**
@@ -1022,24 +1155,32 @@ export class DiscordBridge {
     return urls.slice(0, 2);
   }
 
-  private async replyImageQueueFull(message: Message): Promise<void> {
-    if (this.modes.isSilent(message.channelId)) return;
-    const channel = message.channel as GuildTextBasedChannel;
-    if (!channel.isTextBased()) return;
+  private async replyImageQueueFull(
+    channel: SendableTextChannel,
+    replyToMessageId?: string
+  ): Promise<void> {
+    if (this.modes.isSilent(channel.id)) return;
     try {
       await sendReply(this.asSendable(channel), '圖片分析排隊已滿，請稍後再貼一次。', {
-        logger: this.logger
+        logger: this.logger,
+        ...(replyToMessageId === undefined ? {} : { replyToMessageId })
       });
     } catch (error) {
-      this.logger.warn('failed to reply to a full image queue', { messageId: message.id, error });
+      this.logger.warn('failed to reply to a full image queue', { channelId: channel.id, error });
     }
   }
 
   /** Background vision result -> guild session -> reply on the original message. */
   async deliverImageResult(job: ImageJob, result: ImageAnalysisResult): Promise<void> {
-    if (!this.access.isEnabled(job.message.channelId)) return;
-    const channel = job.message.channel as GuildTextBasedChannel;
-    if (!channel.isTextBased()) return;
+    const direct = !job.message.inGuild();
+    if (
+      direct
+        ? !this.dmAllowlist().has(job.message.author.id)
+        : !this.access.isEnabled(job.message.channelId)
+    ) {
+      return;
+    }
+    const channel = job.message.channel as SendableTextChannel;
 
     const original = job.originalText.replace(/https?:\/\/\S+/gi, '[圖片連結]').trim();
     const body = result.ok ? result.text : `[圖片分析失敗] ${result.error ?? '未知錯誤'}`;
@@ -1053,8 +1194,9 @@ export class DiscordBridge {
     ].join('\n');
 
     const incoming: IncomingDiscordMessage = {
-      guildId: job.message.guildId ?? '',
-      guildName: job.guildName,
+      guildId: direct ? job.message.author.id : (job.message.guildId ?? ''),
+      guildName: direct ? 'DM' : job.guildName,
+      ...(direct ? { direct: true } : {}),
       channelId: job.message.channelId,
       channelName: job.channelName,
       messageId: `${job.id}:image`,
@@ -1113,35 +1255,36 @@ export class DiscordBridge {
     }
   }
 
-  private async replyVideoQueueFull(message: Message): Promise<void> {
-    if (this.modes.isSilent(message.channelId)) return;
-    const channel = message.channel as GuildTextBasedChannel;
-    if (!channel.isTextBased()) return;
+  private async replyVideoQueueFull(
+    channel: SendableTextChannel,
+    replyToMessageId?: string
+  ): Promise<void> {
+    if (this.modes.isSilent(channel.id)) return;
     try {
       await sendReply(this.asSendable(channel), '影片分析排隊已滿，請稍後再貼一次。', {
         logger: this.logger,
-        replyToMessageId: message.id
+        ...(replyToMessageId === undefined ? {} : { replyToMessageId })
       });
     } catch (error) {
-      this.logger.warn('failed to report full video queue', {
-        channelId: message.channelId,
-        messageId: message.id,
-        error
-      });
+      this.logger.warn('failed to report full video queue', { channelId: channel.id, error });
     }
   }
 
   private async deliverVideoResult(job: VideoJob, result: VideoAnalysis): Promise<void> {
-    if (!this.access.isEnabled(job.message.channelId)) {
-      this.logger.debug('video result skipped; channel access disabled', {
+    const direct = !job.message.inGuild();
+    if (
+      direct
+        ? !this.dmAllowlist().has(job.message.author.id)
+        : !this.access.isEnabled(job.message.channelId)
+    ) {
+      this.logger.debug('video result skipped; access denied', {
         channelId: job.message.channelId,
         messageId: job.id
       });
       return;
     }
 
-    const channel = job.message.channel as GuildTextBasedChannel;
-    if (!channel.isTextBased()) return;
+    const channel = job.message.channel as SendableTextChannel;
 
     const original = job.originalContent.replace(/https?:\/\/\S+/gi, '[影片連結]').trim();
     const body = result.ok
@@ -1161,8 +1304,9 @@ export class DiscordBridge {
       name: frame.name
     }));
     const incoming: IncomingDiscordMessage = {
-      guildId: job.message.guildId ?? '',
-      guildName: job.guildName,
+      guildId: direct ? job.message.author.id : (job.message.guildId ?? ''),
+      guildName: direct ? 'DM' : job.guildName,
+      ...(direct ? { direct: true } : {}),
       channelId: job.message.channelId,
       channelName: job.channelName,
       messageId: `${job.id}:video`,
@@ -1234,7 +1378,7 @@ export class DiscordBridge {
     }
   }
 
-  private asSendable(channel: GuildTextBasedChannel): SendableChannel {
+  private asSendable(channel: SendableTextChannel): SendableChannel {
     return {
       send: (options) => channel.send(options),
       sendTyping: () => channel.sendTyping()

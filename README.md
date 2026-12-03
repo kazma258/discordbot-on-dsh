@@ -26,7 +26,8 @@
 | Node.js | `^22.19.0` 或 `>=24.0.0` |
 | Discord Bot | 需要 bot token |
 | Discord 權限 | 需要 `applications.commands` scope |
-| Discord intent | 需要 Message Content intent |
+| Discord intent | 需要 Message Content 與 Direct Messages intent |
+| Client 選項 | 需要 `Partials.Channel`（DM channel 可能不在快取） |
 | 管理指令 | 執行者需要 `Administrator` |
 | Container engine | rootless Podman 或 Docker |
 | 網路 | 第一次建立 image 時需要；影片分析首次執行時 npx 會下載套件；yt-dlp 可從設定卡一鍵安裝 |
@@ -132,6 +133,12 @@ Discord 不支援 `/deeplook off` 這種 trailing text。`off` 是 `mode` 選項
 - @bot 或回覆 bot 的訊息以 `[需回覆]` 送進 DSH。模型不得輸出 `[SILENT]`。
 - 模型在必須回覆時仍沉默，插件送出 `？`。
 - 未開啟的頻道不會送到 DSH。
+
+### 私訊（DM）
+
+在設定卡填入「允許私訊的 User ID」（逗號分隔；留空即全關，`ownerUserId` 自動算進去）。白名單使用者私訊 bot 時，訊息立即進到以 user id 為 key 的 session（標題 `[DM]名字`），模型回覆送到同一個 DM；圖片與影片的背景分析結果也回到該 DM。
+
+DM 不提供 `/deeplook`、`/reset`、`/status`：這些是伺服器指令，DM 裡不會出現。「這個指令只能在伺服器頻道使用」只會出現在有人硬把 guild 指令用在非伺服器情境時。
 
 ### 自主節律（群事件）
 

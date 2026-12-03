@@ -33,6 +33,7 @@ function settings(over: Partial<DiscordPluginSettings> = {}): DiscordPluginSetti
     backfillLimit: 300,
     visionProvider: '',
     visionModel: '',
+    dmUserIds: [],
     ...over
   };
 }

@@ -11,6 +11,8 @@ export interface IncomingDiscordMessage {
   readonly replyRequired: boolean;
   /** Optional messages are recorded during cooldown without producing a reply. */
   readonly cooldownActive?: boolean;
+  /** True for a direct message; guildId then carries the author's user id. */
+  readonly direct?: boolean;
   /** Delivery result of the previous bot reply, for the next model turn. */
   readonly deliveryNote?: string;
   /** Optional JPEG/PNG frames for a background video result. */

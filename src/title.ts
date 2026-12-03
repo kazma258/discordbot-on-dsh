@@ -24,3 +24,8 @@ export function formatGuildSessionTitle(
   const guild = clean(guildName) || guildId;
   return `[${guild}]`.slice(0, 200);
 }
+
+/** One session per DM author: `[DM]Name`. */
+export function formatDirectSessionTitle(userName: string | null | undefined): string {
+  return `[DM]${clean(userName) || 'Direct'}`.slice(0, 200);
+}

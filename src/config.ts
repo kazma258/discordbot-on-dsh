@@ -76,4 +76,18 @@ export interface DiscordPluginSettings {
   readonly visionProvider: string;
   /** Multi-modal model used for background image analysis; '' disables. */
   readonly visionModel: string;
+  /** Discord user ids allowed to DM the bot; empty disables DMs. */
+  readonly dmUserIds: readonly string[];
+}
+
+const USER_ID = /^\d{17,20}$/;
+
+/** Allowed DM authors: each id is validated whole, including ownerUserId. */
+export function dmAllowlistOf(settings: DiscordPluginSettings): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const id of settings.dmUserIds) {
+    if (USER_ID.test(id)) ids.add(id);
+  }
+  if (USER_ID.test(settings.ownerUserId)) ids.add(settings.ownerUserId);
+  return ids;
 }
